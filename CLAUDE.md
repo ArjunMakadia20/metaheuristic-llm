@@ -108,9 +108,11 @@ call `_first_fit`) and need a branch for a new problem's construction heuristic.
 
 ## Current state / next steps
 
-_Updated 2026-07-06 (session: thinking-mode fix + modify-agent work). Two
-commits landed on `main`: (1) the Ollama thinking-mode fix + zero-cost +
-trust/parse hardening, (2) the modify-agent consolidation work._
+_Updated 2026-07-07. History: `main` holds the core code work — (1) the Ollama
+thinking-mode fix + zero-cost + trust/parse hardening, (2) the modify-agent
+consolidation work, plus the initial CLAUDE.md. The `dev` branch adds this
+session's docs-only commits (README refresh, `examples/quick_bench.py`, this
+note) and is not yet merged to main. Do new work on `dev`._
 
 **Where things stand (benchmarked on n=18, seed=201 — greedy=7, optimum=6, GA
 finds 6):**
@@ -144,12 +146,10 @@ genuinely engaged). Reaching 6 needs a different interface, not more compute.
   with randomized-FFD variants.
 - Wire `SolveResult.history` into a convergence plot (roadmap item).
 
-Reusable during-session runner (fixed config for fair before/after) is at the
-session scratchpad as `scratch_bench.py`: `python scratch_bench.py ollama [POP]
-[GEN] [SEEDS_CSV]` — it benchmarks the n18/s201 instance. Recreate it in-repo
-(e.g. `examples/`) if you want it version-controlled.
-
-**Fixed-config benchmark used this session:** one instance (`random_instance(18,
-seed=201)`), seeds `[0,1]`, small LLM (`pop_size`/`generations`) for tractable
-before/after. The full default suite (`--sizes 15 25 40`, 3 seeds) is ~200 LLM
-calls and takes many minutes even with the thinking fix.
+**Benchmark runner:** `examples/quick_bench.py` (promoted from the old session
+scratchpad) runs every solver on one instance for fast before/after work:
+`python examples/quick_bench.py --backend ollama` defaults to n=18/seed=201.
+Parameterized by `--n`, `--instance-seed`, `--seeds`, `--pop`, `--gen`. The full
+default suite (`run_benchmark.py --sizes 15 25 40`, 3 seeds) is ~200 LLM calls
+and takes many minutes even with the thinking fix, so prefer quick_bench for
+iteration.
