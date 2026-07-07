@@ -59,13 +59,6 @@ def main() -> None:
     )
     parser.add_argument("--pop", type=int, default=6, help="LLM population size.")
     parser.add_argument("--gen", type=int, default=8, help="LLM generations.")
-    parser.add_argument(
-        "--modify-mode",
-        choices=["move", "assignment"],
-        default="move",
-        help="LLM modify operator: 'move' (one validated move) or 'assignment' "
-        "(re-emit the whole vector). Default move.",
-    )
     args = parser.parse_args()
 
     if args.backend == "ollama":
@@ -82,15 +75,10 @@ def main() -> None:
         GreedySolver(),
         SimulatedAnnealing(),
         GeneticAlgorithm(),
-        LLMMetaheuristic(
-            backend=backend, pop_size=args.pop, generations=args.gen, modify_mode=args.modify_mode
-        ),
+        LLMMetaheuristic(backend=backend, pop_size=args.pop, generations=args.gen),
     ]
 
-    print(
-        f"Backend: {backend.name}  pop={args.pop} gen={args.gen} "
-        f"modify_mode={args.modify_mode} seeds={args.seeds}"
-    )
+    print(f"Backend: {backend.name}  pop={args.pop} gen={args.gen} seeds={args.seeds}")
     print(f"Instance {name}: n={problem.instance.n} lower_bound={problem.lower_bound():.0f}\n")
 
     t = time.perf_counter()

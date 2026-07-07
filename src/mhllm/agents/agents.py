@@ -33,12 +33,6 @@ SYSTEM = (
     "ONLY the JSON object, no prose."
 )
 
-SYSTEM_MOVE = (
-    "You are an expert combinatorial optimization solver. You improve a "
-    "bin-packing solution by choosing ONE local move. Return ONLY a single JSON "
-    "object describing that move, no prose."
-)
-
 
 def _payload(problem: Problem) -> str:
     """The machine-readable instance block every prompt ends with."""
@@ -205,170 +199,19 @@ def _bin_report(problem: Problem, repr: list[int]) -> tuple[int, str]:
     return len(loads), "\n".join(lines)
 
 
-def _move_payload(problem: Problem, solution: Solution) -> str:
-    """Machine-readable block for move mode: instance + current assignment.
-
-    Includes the current ``assignment`` (so the offline MockBackend can compute a
-    valid merge) and a ``respond_with`` marker signalling the expected shape.
-    """
-    data = {
-        "sizes": problem.instance.sizes,
-        "capacity": problem.instance.capacity,
-        "assignment": list(solution.repr),
-        "respond_with": "merge",
-    }
-    return "```json\n" + json.dumps(data) + "\n```"
-
-
-def _extract_move_from_obj(obj):
-    """Pull a ('merge', (i, j)) or ('move', (item, to)) tuple out of a JSON object."""
-    if not isinstance(obj, dict):
-        return None
-    if "merge" in obj:
-        arr = obj["merge"]
-        if isinstance(arr, list) and len(arr) == 2:
-            i, j = _coerce_bin_index(arr[0]), _coerce_bin_index(arr[1])
-            if i is not None and j is not None:
-                return ("merge", (i, j))
-    if isinstance(obj.get("move"), dict):
-        mv = obj["move"]
-        k, j = _coerce_bin_index(mv.get("item")), _coerce_bin_index(mv.get("to"))
-        if k is not None and j is not None:
-            return ("move", (k, j))
-    return None
-
-
-def _parse_move(text: str):
-    """Best-effort extraction of a single move from a model response, else None.
-
-    Defensive like ``_parse_assignment``: try the whole text, then every balanced
-    ``{...}`` object. The output is tiny (two integers), which is the whole point
-    of move mode — far less for a small model to get wrong than a full n-int
-    assignment.
-    """
-    if not text or not text.strip():
-        return None
-    candidates = [text.strip()]
-    candidates.extend(_iter_json_objects(text))
-    for chunk in candidates:
-        try:
-            obj = json.loads(chunk)
-        except (json.JSONDecodeError, ValueError):
-            continue
-        move = _extract_move_from_obj(obj)
-        if move is not None:
-            return move
-    return None
-
-
-def _apply_move(problem: Problem, solution: Solution, move) -> tuple[Solution | None, str]:
-    """Validate and apply a move in code; feasibility is guaranteed by construction.
-
-    Returns ``(new_solution, "applied")`` if the move is legal, else
-    ``(None, reason)`` where reason is one of ``same_bin``, ``unknown_bin``,
-    ``exceeds_capacity``, ``bad_item``, ``no_op``. Because the capacity check
-    happens here, the model can never produce an infeasible full solution — the
-    core advantage of move mode over re-emitting a whole assignment.
-    """
-    kind, data = move
-    sizes = problem.instance.sizes
-    cap = problem.instance.capacity
-    repr_ = list(solution.repr)
-    loads: dict[int, float] = {}
-    for i, b in enumerate(repr_):
-        loads[b] = loads.get(b, 0.0) + sizes[i]
-
-    if kind == "merge":
-        i, j = data
-        if i == j:
-            return None, "same_bin"
-        if i not in loads or j not in loads:
-            return None, "unknown_bin"
-        if loads[i] + loads[j] > cap + 1e-9:
-            return None, "exceeds_capacity"
-        new = [i if b == j else b for b in repr_]  # empty bin j into bin i
-    else:  # "move"
-        k, j = data
-        if not (0 <= k < len(repr_)):
-            return None, "bad_item"
-        if repr_[k] == j:
-            return None, "no_op"
-        if loads.get(j, 0.0) + sizes[k] > cap + 1e-9:
-            return None, "exceeds_capacity"
-        new = list(repr_)
-        new[k] = j
-
-    sol = problem.evaluate(
-        Solution(repr=new, meta={"origin": "modify_move", "move_status": "applied", "move_kind": kind})
-    )
-    return sol, "applied"
-
-
 class ModificationAgent:
     """Refine an existing solution — the LLM analogue of a local-search move.
 
-    Two modes:
-
-    * ``mode="move"`` (default) — the model returns a single move as tiny JSON
-      (``{"merge": [i, j]}`` or ``{"move": {"item": k, "to": j}}``) which the
-      code validates against capacity and applies. Feasibility is guaranteed by
-      construction, so the model never emits an infeasible full solution.
-    * ``mode="assignment"`` — the model re-emits the entire n-int assignment.
-      Kept for the ablation: an 8B model tends to make arithmetic errors on the
-      full vector (its proposals overflow and get repaired), which is exactly
-      what move mode avoids.
+    The prompt hands the model explicit per-bin loads plus the core packing
+    insight (two bins whose loads sum to <= capacity can be merged) and a worked
+    example, then demands strict JSON. This is deliberately concrete so an 8B
+    local model can *reason about consolidation* rather than echo the input.
     """
 
-    def __init__(self, backend: LLMBackend, mode: str = "move"):
-        if mode not in ("move", "assignment"):
-            raise ValueError(f"mode must be 'move' or 'assignment', got {mode!r}")
+    def __init__(self, backend: LLMBackend):
         self.backend = backend
-        self.mode = mode
 
     def modify(self, problem: Problem, solution: Solution, *, seed: int = 0) -> Solution:
-        if self.mode == "assignment":
-            return self._modify_assignment(problem, solution, seed=seed)
-        return self._modify_move(problem, solution, seed=seed)
-
-    def _modify_move(self, problem: Problem, solution: Solution, *, seed: int = 0) -> Solution:
-        cap = problem.instance.capacity
-        n_bins, report = _bin_report(problem, solution.repr)
-        prompt = (
-            f"{problem.describe()}\n\n"
-            f"CURRENT SOLUTION uses {n_bins} bins. Bin loads (lightest first):\n"
-            f"{report}\n\n"
-            f"Choose ONE move that keeps every bin within capacity {cap:g} and helps "
-            f"reduce the number of bins. Prefer merging two bins whose loads sum to "
-            f"<= {cap:g}: all items of one then move into the other, emptying a bin.\n\n"
-            f"Respond with ONLY one JSON object, no prose, in one of these forms:\n"
-            f'  {{"merge": [i, j]}}                combine bin j into bin i (needs load[i]+load[j] <= {cap:g})\n'
-            f'  {{"move": {{"item": k, "to": j}}}}    move item k into bin j\n\n'
-            f"Example: if bin 4 has load 30 and bin 1 has load 60, then 30 + 60 = 90 "
-            f'<= {cap:g}, so respond {{"merge": [1, 4]}}.\n\n'
-            f"{_move_payload(problem, solution)}"
-        )
-        resp = self.backend.complete(prompt, system=SYSTEM_MOVE, seed=seed)
-        move = _parse_move(resp.text)
-        if move is None:
-            log.warning(
-                "[modify] no parseable assignment or move from backend; keeping "
-                "incumbent (this LLM call produced nothing usable). snippet=%r",
-                resp.text[:160],
-            )
-            out = solution.copy()
-            out.meta["fallback"] = "modify_parse"
-            return out
-        applied, status = _apply_move(problem, solution, move)
-        if applied is None:
-            # Well-formed but not a legal/useful move: keep the incumbent. This is
-            # NOT a fallback (the model produced valid JSON) — track it separately.
-            out = solution.copy()
-            out.meta["move_status"] = "rejected"
-            out.meta["move_reject_reason"] = status
-            return out
-        return applied
-
-    def _modify_assignment(self, problem: Problem, solution: Solution, *, seed: int = 0) -> Solution:
         n = problem.instance.n
         cap = problem.instance.capacity
         n_bins, report = _bin_report(problem, solution.repr)
