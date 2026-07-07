@@ -9,8 +9,15 @@ Loop:
 
 This is the piece that mirrors your research directly, and it's what you'll
 benchmark against the classical baselines. The backend is injected, so the
-exact same solver runs offline (MockBackend) or against a real model
-(AnthropicBackend).
+exact same solver runs offline (MockBackend) or against a real local model
+(OllamaBackend).
+
+The modify operator has two modes (see ``ModificationAgent``): ``move`` (default)
+where the model picks one validated-in-code move, and ``assignment`` where it
+re-emits the whole vector. Move mode uses plateau acceptance (a non-worsening
+move is accepted) because a single move rarely *strictly* reduces the bin count
+in one step — that is the correct semantics for a local-search move operator and
+lets the search traverse equal-cost states toward an improvement.
 """
 
 from __future__ import annotations
@@ -44,15 +51,17 @@ class LLMMetaheuristic(Solver):
         backend: LLMBackend | None = None,
         pop_size: int = 6,
         generations: int = 8,
+        modify_mode: str = "move",
     ):
         self.backend = backend or MockBackend()
         self.pop_size = pop_size
         self.generations = generations
+        self.modify_mode = modify_mode
 
     def solve(self, problem: Problem, *, seed: int = 0) -> SolveResult:
         start = self._now()
         init = InitializationAgent(self.backend)
-        modifier = ModificationAgent(self.backend)
+        modifier = ModificationAgent(self.backend, mode=self.modify_mode)
         llm_calls = 0
 
         # Trust counters: how many LLM calls silently fell back to a heuristic
@@ -60,6 +69,9 @@ class LLMMetaheuristic(Solver):
         # genuinely used the model for every accepted solution.
         fallbacks = 0
         repairs = 0
+        # Move-mode diagnostics: did the model pick legal, applicable moves?
+        moves_applied = 0
+        moves_rejected = 0
 
         population = init.generate(problem, self.pop_size, seed=seed)
         llm_calls += self.pop_size
@@ -86,13 +98,20 @@ class LLMMetaheuristic(Solver):
                     fallbacks += 1
                 if child.meta.get("repaired"):
                     repairs += 1
-                # Elitism: a refinement must not regress below its parent. This
-                # keeps the warm-started incumbent alive so the model gets a
-                # fresh attempt to consolidate it every generation.
-                if child.feasible and problem.better(child.cost, parent.cost):
-                    refined.append(child)
+                if child.meta.get("move_status") == "applied":
+                    moves_applied += 1
+                elif child.meta.get("move_status") == "rejected":
+                    moves_rejected += 1
+                # Acceptance. In move mode a single move rarely *strictly* reduces
+                # the bin count, so accept any non-worsening feasible move (plateau
+                # traversal) — otherwise the operator is inert. In assignment mode
+                # keep strict elitism. Either way the global best (below) only
+                # advances on a real improvement, so the greedy floor still holds.
+                if self.modify_mode == "move":
+                    accept = child.feasible and not problem.better(parent.cost, child.cost)
                 else:
-                    refined.append(parent.copy())
+                    accept = child.feasible and problem.better(child.cost, parent.cost)
+                refined.append(child if accept else parent.copy())
             population = refined + population[n_refine:]
 
             gen_best = min(population, key=lambda s: s.cost)
@@ -110,5 +129,7 @@ class LLMMetaheuristic(Solver):
                 "generations": float(self.generations),
                 "fallbacks": float(fallbacks),
                 "repairs": float(repairs),
+                "moves_applied": float(moves_applied),
+                "moves_rejected": float(moves_rejected),
             },
         )

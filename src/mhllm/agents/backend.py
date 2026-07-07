@@ -53,6 +53,19 @@ class MockBackend(LLMBackend):
     def complete(self, prompt: str, *, system: str = "", seed: int = 0) -> LLMResponse:
         payload = _extract_json_payload(prompt)
         rng = random.Random(seed)
+        # Move mode: the payload carries the current assignment and asks for a
+        # single move. Return a valid merge if one exists (two bins whose loads
+        # fit together), else a harmless no-op move — always well-formed, so the
+        # move-parsing/applying machinery is exercised with no fallback.
+        if payload and payload.get("respond_with") == "merge" and "sizes" in payload:
+            assignment = payload.get("assignment", [])
+            merge = _mock_merge(assignment, payload["sizes"], payload["capacity"])
+            if merge is not None:
+                return LLMResponse(text=json.dumps({"merge": merge}), meta={"backend": "mock"})
+            first_bin = assignment[0] if assignment else 0
+            return LLMResponse(
+                text=json.dumps({"move": {"item": 0, "to": first_bin}}), meta={"backend": "mock"}
+            )
         if payload and "sizes" in payload and "capacity" in payload:
             assignment = _ffd(payload["sizes"], payload["capacity"], rng, jitter="jitter" in prompt)
             return LLMResponse(text=json.dumps({"assignment": assignment}), meta={"backend": "mock"})
@@ -216,6 +229,24 @@ class OllamaBackend(LLMBackend):
 
 
 # --- helpers ------------------------------------------------------------
+def _mock_merge(assignment: list[int], sizes: list[float], capacity: float) -> list[int] | None:
+    """Return two bin indices [i, j] whose loads fit together, or None.
+
+    The offline stand-in for 'the model picked a valid merge': pick the two
+    lightest bins that can be combined without exceeding capacity.
+    """
+    loads: dict[int, float] = {}
+    for i, b in enumerate(assignment):
+        loads[b] = loads.get(b, 0.0) + sizes[i]
+    order = sorted(loads, key=lambda b: loads[b])
+    for a in range(len(order)):
+        for c in range(a + 1, len(order)):
+            i, j = order[a], order[c]
+            if loads[i] + loads[j] <= capacity + 1e-9:
+                return [i, j]
+    return None
+
+
 def _extract_json_payload(prompt: str) -> dict | None:
     """Pull the last ```json ... ``` block out of a prompt, if present."""
     marker = "```json"

@@ -18,7 +18,7 @@ from mhllm import (
     random_instance,
 )
 from mhllm.agents import InitializationAgent, ModificationAgent, RepairAgent
-from mhllm.agents.agents import _parse_assignment
+from mhllm.agents.agents import _apply_move, _parse_assignment, _parse_move
 from mhllm.agents.backend import LLMBackend, LLMResponse
 from mhllm.benchmark import run_benchmark, summarize
 from mhllm.problems.base import Solution
@@ -247,7 +247,114 @@ def test_llm_solver_never_worse_than_greedy_even_with_useless_backend():
     prob = random_instance(18, capacity=100.0, seed=201)  # greedy leaves a gap
     greedy = GreedySolver().solve(prob, seed=0)
     stub = _StubBackend("no assignment here, just prose")  # every LLM call fails
-    llm = LLMMetaheuristic(backend=stub, pop_size=4, generations=3).solve(prob, seed=0)
+    llm = LLMMetaheuristic(backend=stub, pop_size=4, generations=3, modify_mode="assignment").solve(
+        prob, seed=0
+    )
     assert llm.feasible
     assert llm.cost <= greedy.cost  # FFD warm start guarantees the floor
     assert llm.stats["fallbacks"] > 0  # and we can see the backend was useless
+
+
+# --- move-based modify operator -----------------------------------------
+@pytest.fixture
+def four_bins():
+    # Each item in its own bin: loads 40, 60, 30, 70. Several pairs can merge.
+    prob = BinPacking(BinPackingInstance(sizes=[40, 60, 30, 70], capacity=100.0))
+    return prob, prob.evaluate(Solution(repr=[0, 1, 2, 3]))
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ('{"merge": [0, 1]}', ("merge", (0, 1))),
+        ("let's combine them:\n```json\n{\"merge\": [2, 3]}\n```", ("merge", (2, 3))),
+        ('{"reason": "x", "merge": [1, 0]}', ("merge", (1, 0))),
+        ('{"move": {"item": 3, "to": 1}}', ("move", (3, 1))),
+        ('{"move": {"item": "2", "to": "0"}}', ("move", (2, 0))),  # quoted digits coerced
+    ],
+)
+def test_parse_move_extracts_valid(text, expected):
+    assert _parse_move(text) == expected
+
+
+@pytest.mark.parametrize("text", ["", "   ", "no json here", "{}", '{"merge": [1]}', '{"merge": [1,2,3]}'])
+def test_parse_move_rejects_bad(text):
+    assert _parse_move(text) is None
+
+
+def test_apply_merge_valid_reduces_bins(four_bins):
+    prob, sol = four_bins
+    new, status = _apply_move(prob, sol, ("merge", (0, 1)))  # 40 + 60 = 100
+    assert status == "applied"
+    assert new.feasible
+    assert new.cost == 3.0  # 4 bins -> 3
+    assert new.repr[1] == new.repr[0]  # item 1 moved into bin 0
+
+
+@pytest.mark.parametrize(
+    "move,reason",
+    [
+        (("merge", (0, 0)), "same_bin"),
+        (("merge", (1, 3)), "exceeds_capacity"),  # 60 + 70 = 130 > 100
+        (("merge", (0, 9)), "unknown_bin"),
+        (("move", (3, 1)), "exceeds_capacity"),  # bin 1 has 60, +70 > 100
+        (("move", (99, 0)), "bad_item"),
+        (("move", (0, 0)), "no_op"),  # item 0 already in bin 0
+    ],
+)
+def test_apply_move_rejects_illegal(four_bins, move, reason):
+    prob, sol = four_bins
+    new, status = _apply_move(prob, sol, move)
+    assert new is None
+    assert status == reason
+
+
+def test_apply_item_move_valid(four_bins):
+    prob, sol = four_bins
+    new, status = _apply_move(prob, sol, ("move", (2, 0)))  # item 2 (30) into bin 0 (40) -> 70
+    assert status == "applied"
+    assert new.feasible
+    assert new.repr[2] == 0
+
+
+def test_modification_move_mode_applies_merge(four_bins):
+    prob, sol = four_bins
+    agent = ModificationAgent(_StubBackend('{"merge": [2, 3]}'), mode="move")  # 30 + 70 = 100
+    out = agent.modify(prob, sol, seed=0)
+    assert out.feasible
+    assert out.cost == 3.0
+    assert out.meta.get("move_status") == "applied"
+    assert out.meta.get("fallback") is None
+
+
+def test_modification_move_mode_rejects_bad_move_without_fallback(four_bins, caplog):
+    prob, sol = four_bins
+    agent = ModificationAgent(_StubBackend('{"merge": [1, 3]}'), mode="move")  # 130 > 100
+    out = agent.modify(prob, sol, seed=0)
+    assert out.cost == sol.cost  # incumbent kept
+    assert out.meta.get("move_status") == "rejected"
+    assert out.meta.get("move_reject_reason") == "exceeds_capacity"
+    assert out.meta.get("fallback") is None  # a rejected move is NOT a parse fallback
+
+
+def test_modification_move_mode_malformed_is_visible_fallback(four_bins, caplog):
+    prob, sol = four_bins
+    agent = ModificationAgent(_StubBackend("I cannot help with that"), mode="move")
+    with caplog.at_level("WARNING", logger="mhllm.agents"):
+        out = agent.modify(prob, sol, seed=0)
+    assert out.meta.get("fallback") == "modify_parse"  # tagged, not silent
+    assert "no parseable" in caplog.text
+
+
+def test_move_operator_consolidates_suboptimal_offline(four_bins):
+    # The move-aware MockBackend should pick a valid merge and consolidate.
+    prob, sol = four_bins  # 4 bins, optimum is 2 (40+60, 30+70)
+    agent = ModificationAgent(MockBackend(), mode="move")
+    out = agent.modify(prob, sol, seed=0)
+    assert out.feasible
+    assert out.cost < sol.cost  # genuinely fewer bins
+
+
+def test_invalid_modify_mode_raises():
+    with pytest.raises(ValueError, match="mode must be"):
+        ModificationAgent(MockBackend(), mode="nonsense")
