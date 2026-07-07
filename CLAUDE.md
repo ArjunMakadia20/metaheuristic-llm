@@ -108,48 +108,65 @@ call `_first_fit`) and need a branch for a new problem's construction heuristic.
 
 ## Current state / next steps
 
-_Updated 2026-07-07. History: `main` holds the core code work — (1) the Ollama
-thinking-mode fix + zero-cost + trust/parse hardening, (2) the modify-agent
-consolidation work, plus the initial CLAUDE.md. The `dev` branch adds this
-session's docs-only commits (README refresh, `examples/quick_bench.py`, this
-note) and is not yet merged to main. Do new work on `dev`._
+_Updated 2026-07-07 (session 3: move-based operator). Branches: `main` has the
+core work (thinking-mode fix, modify-agent consolidation) + merged docs (README,
+`quick_bench.py`). This session is on **`move-based-operator`** — NOT merged,
+under review._
 
-**Where things stand (benchmarked on n=18, seed=201 — greedy=7, optimum=6, GA
-finds 6):**
-- Before: with thinking mode on, a `--ollama` run **crashed** (call > 120s
-  socket timeout, `TimeoutError` uncaught). Unusable.
-- After the thinking fix (old prompt): runs fine (~9s/call, `fallbacks=0`) but
-  the LLM produced **18 bins** (one item per bin) — feasible but useless.
-- After the modify-agent work (warm start + bin-load prompt + elitism +
-  preserving repair): the LLM **ties greedy at 7.0** with a guaranteed floor
-  and `fallbacks=0` (model used for every call).
-- Raising generations did NOT break the tie: pop=6/gen=8 gives 16 modify
-  attempts/solve and still lands 7.0, with `repairs=16` — i.e. **every** modify
-  call overflowed and was pulled back to 7. qwen3:8b reliably makes packing
-  errors when re-emitting all 18 assignments, so it never lands a feasible 6.
-  More attempts of the same interface won't help — don't re-run that.
+**The move-based modify operator is implemented and default.**
+`ModificationAgent(mode="move")` has the model return one tiny move —
+`{"merge": [i, j]}` or `{"move": {"item": k, "to": j}}` — which is validated
+against capacity and applied in code, so **feasibility is guaranteed by
+construction**. `mode="assignment"` (re-emit the whole vector) is kept for the
+ablation. `LLMMetaheuristic(modify_mode=...)` threads the mode, uses plateau
+acceptance in move mode (accept any non-worsening feasible move — a single move
+rarely *strictly* cuts the bin count), and reports `moves_applied`/`moves_rejected`.
 
-This is a solid "competitive-with greedy" prototype (never worse, model
-genuinely engaged). Reaching 6 needs a different interface, not more compute.
+**Result on n=18/seed=201 (greedy=7, optimum=6), real qwen3:8b, pop=6/gen=8:**
+- LLM **ties greedy at 7** (both seeds), `fallbacks=0` — qwen emitted a
+  well-formed, parseable move on **every** call (22/22 per solve); ~1–2 moves
+  applied, ~14–15 rejected in-code per solve.
+- **What the move interface FIXED:** in `assignment` mode qwen overflowed on
+  every full-vector emission (`repairs=16/16`, useless 18-bin outputs earlier).
+  In `move` mode the output always parses and every *applied* move is feasible by
+  construction. The format/feasibility problem is solved — this is a real,
+  demonstrated improvement over the assignment interface.
+- **Why it still ties (probe, 12 modify calls on the FFD warm start): 12/12
+  `rejected:exceeds_capacity`.** qwen behaves sensibly — it proposes real merges
+  of real bin pairs — but every pair exceeds capacity, and the code correctly
+  rejects them.
 
-**Next steps (good for a fresh session), highest-leverage first:**
-- **Move-based modify** (the real fix): have the model output just the two bin
-  indices to merge (tiny, low-error output like `{"merge": [i, j]}`) instead of
-  a full 18-int assignment; validate `load[i]+load[j] <= capacity` and apply the
-  merge in code. Guarantees feasibility and sidesteps the model's arithmetic
-  errors, while keeping "LLM as the operator" (it chooses the move). This is the
-  path from tie → genuine win on s201.
-- Then sweep instances/seeds to characterize *when* it beats greedy (goal is
-  "on some instances," not universally).
-- `InitializationAgent`'s raw LLM proposals are weak (the FFD warm start is
-  carrying the floor); prompt it with the same load/merge framing or seed it
-  with randomized-FFD variants.
-- Wire `SolveResult.history` into a convergence plot (roadmap item).
+**Why 6 is unreachable here — a STRUCTURAL finding, not a model failure:**
+The FFD warm start is a **strict single-move local optimum**. Verified
+exhaustively: across n∈{10..24}, seeds 100–399, every instance where greedy beats
+the lower bound has **zero** mergeable bin pairs and **zero** movable orphans
+(a one-item bin whose item fits elsewhere). This is structural — FFD opens a new
+bin only when leftover items fit nowhere, so by construction no single merge or
+item-move improves its output. On s201 the light bin holds one item of size 18
+and the largest free space elsewhere is 16, so it can't be relocated at all.
+Reaching 6 needs *simultaneous multi-bin* rearrangement (what SA/GA do over
+thousands of moves) — beyond a one-move-per-call operator.
 
-**Benchmark runner:** `examples/quick_bench.py` (promoted from the old session
-scratchpad) runs every solver on one instance for fast before/after work:
-`python examples/quick_bench.py --backend ollama` defaults to n=18/seed=201.
-Parameterized by `--n`, `--instance-seed`, `--seeds`, `--pop`, `--gen`. The full
-default suite (`run_benchmark.py --sizes 15 25 40`, 3 seeds) is ~200 LLM calls
-and takes many minutes even with the thinking fix, so prefer quick_bench for
-iteration.
+**Honest takeaway:** an LLM-as-single-move-operator inherits the same
+local-optimum limits as classical single-move local search. Better move
+*selection* (the LLM's strength) doesn't help when *no* improving move exists.
+The move interface is still the right call — it makes the model's output reliably
+well-formed and feasible — but beating greedy needs richer moves or metaheuristic
+escape.
+
+**Next steps, highest-leverage first:**
+- **Compound "dissolve" move**: let the model name ONE bin to dissolve; code
+  evicts its items and re-places them via first-fit into others, allowing a small
+  item to be swapped out to make room (a 2-item exchange a single move can't
+  express). Escapes the FFD local optimum while keeping "LLM picks the target,
+  code guarantees feasibility." Most promising path to actually beating greedy.
+- **Metaheuristic escape**: SA-style occasional uphill acceptance, random
+  restarts, or a non-FFD warm start, so the operator isn't trapped at FFD.
+- **Fairer operator benchmark**: the move operator *does* consolidate suboptimal
+  packings (unit-tested); benchmark it as "improve a random k-bin packing," not
+  only "beat FFD," to show its value where improving moves exist.
+
+**Runners:** `examples/quick_bench.py --backend ollama --modify-mode {move,assignment}`
+compares the two operators on one instance (defaults n=18/seed=201; params
+`--n`, `--instance-seed`, `--seeds`, `--pop`, `--gen`). The full suite
+(`run_benchmark.py --sizes 15 25 40`) is ~200 LLM calls — prefer quick_bench.
