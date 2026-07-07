@@ -217,3 +217,37 @@ def test_ollama_warns_visibly_on_empty_response(monkeypatch, caplog):
         resp = OllamaBackend().complete("prompt")
     assert resp.meta["empty"] is True
     assert "EMPTY" in caplog.text
+
+
+# --- feasibility-preserving repair --------------------------------------
+def test_repair_preserves_already_feasible_bins():
+    # bin {0,1}=90 is fine; bin {2,3}=120 overflows. Repair must fix only the
+    # overflow and leave the feasible bin's membership intact.
+    prob = BinPacking(BinPackingInstance(sizes=[60, 30, 70, 50], capacity=100.0))
+    broken = prob.evaluate(Solution(repr=[0, 0, 1, 1]))
+    assert not broken.feasible
+    fixed = RepairAgent(MockBackend()).repair(prob, broken, seed=0)
+    assert fixed.feasible
+    assert fixed.repr[0] == fixed.repr[1]  # items 0 and 1 stayed together
+    assert fixed.repr[2] != fixed.repr[3]  # the overflow pair was split
+
+
+def test_repair_consolidates_a_near_miss_to_optimal():
+    # A one-bin-overflow near-miss should repair to the optimal 2 bins, not blow
+    # up into many bins.
+    prob = BinPacking(BinPackingInstance(sizes=[50, 50, 50, 50], capacity=100.0))
+    broken = prob.evaluate(Solution(repr=[0, 0, 0, 1]))  # bin 0 holds 150
+    fixed = RepairAgent(MockBackend()).repair(prob, broken, seed=0)
+    assert fixed.feasible
+    assert fixed.cost == 2.0
+
+
+# --- warm-start floor: never worse than greedy --------------------------
+def test_llm_solver_never_worse_than_greedy_even_with_useless_backend():
+    prob = random_instance(18, capacity=100.0, seed=201)  # greedy leaves a gap
+    greedy = GreedySolver().solve(prob, seed=0)
+    stub = _StubBackend("no assignment here, just prose")  # every LLM call fails
+    llm = LLMMetaheuristic(backend=stub, pop_size=4, generations=3).solve(prob, seed=0)
+    assert llm.feasible
+    assert llm.cost <= greedy.cost  # FFD warm start guarantees the floor
+    assert llm.stats["fallbacks"] > 0  # and we can see the backend was useless

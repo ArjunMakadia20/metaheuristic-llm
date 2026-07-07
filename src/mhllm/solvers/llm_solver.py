@@ -17,8 +17,23 @@ from __future__ import annotations
 
 from ..agents.agents import InitializationAgent, ModificationAgent
 from ..agents.backend import LLMBackend, MockBackend
-from ..problems.base import Problem
+from ..problems.base import Problem, Solution
 from .base import SolveResult, Solver
+
+
+def _warm_start(problem: Problem) -> Solution | None:
+    """A deterministic first-fit-decreasing packing to seed the population.
+
+    Warm-starting a metaheuristic with a construction heuristic is standard
+    practice: it hands the LLM modify-operator a strong incumbent to improve and
+    guarantees the solver never finishes worse than greedy. Any result *below*
+    greedy is then attributable to the model's consolidation, not the seed.
+    Returns None for problems that don't expose a first-fit constructor.
+    """
+    if hasattr(problem, "_first_fit") and hasattr(problem, "instance"):
+        order = sorted(range(problem.instance.n), key=lambda i: -problem.instance.sizes[i])
+        return problem.evaluate(Solution(repr=problem._first_fit(order), meta={"origin": "seed_ffd"}))
+    return None
 
 
 class LLMMetaheuristic(Solver):
@@ -50,6 +65,12 @@ class LLMMetaheuristic(Solver):
         llm_calls += self.pop_size
         fallbacks += sum(1 for s in population if s.meta.get("fallback"))
         repairs += sum(1 for s in population if s.meta.get("repaired"))
+        # Warm start: seed the pool with a deterministic FFD packing so the modify
+        # operator refines a strong incumbent (not init noise) and the solver
+        # never finishes worse than greedy.
+        seed_sol = _warm_start(problem)
+        if seed_sol is not None:
+            population.append(seed_sol)
         best = min(population, key=lambda s: s.cost).copy()
         history = [(0, best.cost)]
 
@@ -65,7 +86,13 @@ class LLMMetaheuristic(Solver):
                     fallbacks += 1
                 if child.meta.get("repaired"):
                     repairs += 1
-                refined.append(child)
+                # Elitism: a refinement must not regress below its parent. This
+                # keeps the warm-started incumbent alive so the model gets a
+                # fresh attempt to consolidate it every generation.
+                if child.feasible and problem.better(child.cost, parent.cost):
+                    refined.append(child)
+                else:
+                    refined.append(parent.copy())
             population = refined + population[n_refine:]
 
             gen_best = min(population, key=lambda s: s.cost)

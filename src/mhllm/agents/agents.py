@@ -176,23 +176,66 @@ class InitializationAgent:
         return pool
 
 
+def _bin_report(problem: Problem, repr: list[int]) -> tuple[int, str]:
+    """Per-bin load report, lightest bin first (the natural merge candidates).
+
+    Giving the model concrete loads and free space — not just the raw
+    assignment vector — is what lets a small model reason about *which* bins can
+    be combined, instead of guessing.
+    """
+    sizes = problem.instance.sizes
+    cap = problem.instance.capacity
+    loads: dict[int, float] = {}
+    items: dict[int, list[int]] = {}
+    for i, b in enumerate(repr):
+        loads[b] = loads.get(b, 0.0) + sizes[i]
+        items.setdefault(b, []).append(i)
+    lines = []
+    for b in sorted(loads, key=lambda b: loads[b]):
+        desc = ", ".join(f"item {i}(size {sizes[i]:g})" for i in items[b])
+        lines.append(
+            f"  bin {b}: load {loads[b]:g}/{cap:g}, free {cap - loads[b]:g}, holds [{desc}]"
+        )
+    return len(loads), "\n".join(lines)
+
+
 class ModificationAgent:
-    """Refine an existing solution — the LLM analogue of a local-search move."""
+    """Refine an existing solution — the LLM analogue of a local-search move.
+
+    The prompt hands the model explicit per-bin loads plus the core packing
+    insight (two bins whose loads sum to <= capacity can be merged) and a worked
+    example, then demands strict JSON. This is deliberately concrete so an 8B
+    local model can *reason about consolidation* rather than echo the input.
+    """
 
     def __init__(self, backend: LLMBackend):
         self.backend = backend
 
     def modify(self, problem: Problem, solution: Solution, *, seed: int = 0) -> Solution:
+        n = problem.instance.n
+        cap = problem.instance.capacity
+        n_bins, report = _bin_report(problem, solution.repr)
         prompt = (
             f"{problem.describe()}\n\n"
-            f"Here is a current packing using {solution.meta.get('bins_used', '?')} bins: "
-            f"{solution.repr}. Improve it — try to merge lightly-filled bins and reduce "
-            f"the bin count without exceeding capacity. Add 'jitter' if you want to "
-            f"explore a different structure. Return JSON: {{\"assignment\": [...] }}.\n\n"
+            f"CURRENT SOLUTION uses {n_bins} bins. Bin loads (lightest first):\n"
+            f"{report}\n\n"
+            f"GOAL: return a new assignment that uses FEWER bins than {n_bins}.\n"
+            f"Key rule: if two bins have loads that sum to <= {cap:g}, every item "
+            f"in one bin fits into the other, so one bin becomes empty. Work from "
+            f"the lightest bins: try to empty at least one by moving its items into "
+            f"other bins that have enough free space. No bin may exceed {cap:g}.\n\n"
+            f"Worked example (capacity 100):\n"
+            f"  bin 2: load 45, holds [item a(size 20), item b(size 25)]\n"
+            f"  bin 0: load 50, holds [item c(size 50)]\n"
+            f"  45 + 50 = 95 <= 100, so move items a and b into bin 0. Now bin 0 has "
+            f"load 95 and bin 2 is empty — the bin count drops by one.\n\n"
+            f"Return STRICT JSON ONLY (no prose), an array of exactly {n} integers "
+            f"where element i is the 0-based bin index of item i:\n"
+            f'{{"assignment": [...]}}\n\n'
             f"{_payload(problem)}"
         )
         resp = self.backend.complete(prompt, system=SYSTEM, seed=seed)
-        arr = _parse_assignment(resp.text, problem.instance.n)
+        arr = _parse_assignment(resp.text, n)
         if arr is None:
             log.warning(
                 "[modify] no parseable assignment from backend; keeping incumbent "
@@ -212,15 +255,51 @@ class ModificationAgent:
 class RepairAgent:
     """Turn an infeasible solution into a feasible one.
 
-    The mock/model may fail, so this always guarantees feasibility by falling
-    back to a deterministic first-fit repair of the offending items.
+    Feasibility-preserving: only items sitting in over-capacity bins are moved,
+    largest-first, into bins that have room (opening a new bin as a last
+    resort). Bins that were already within capacity are left intact, so a
+    near-miss consolidation from the model is *repaired*, not discarded and
+    replaced by a from-scratch first-fit (which was often worse than greedy).
+    Always terminates feasible because any item can open its own bin.
     """
 
     def __init__(self, backend: LLMBackend):
         self.backend = backend
 
     def repair(self, problem: Problem, solution: Solution, *, seed: int = 0) -> Solution:
-        # Deterministic guaranteed-feasible repair (first-fit the raw order).
-        order = list(range(problem.instance.n))
-        repaired = problem._first_fit(order)
-        return problem.evaluate(Solution(repr=repaired, meta={"origin": "repair"}))
+        sizes = problem.instance.sizes
+        cap = problem.instance.capacity
+        assignment = list(solution.repr)
+
+        loads: dict[int, float] = {}
+        members: dict[int, list[int]] = {}
+        for i, b in enumerate(assignment):
+            loads[b] = loads.get(b, 0.0) + sizes[i]
+            members.setdefault(b, []).append(i)
+
+        # Evict items (largest first) from each overflowing bin until it fits.
+        displaced: list[int] = []
+        for b in list(loads):
+            for i in sorted(members[b], key=lambda i: -sizes[i]):
+                if loads[b] <= cap + 1e-9:
+                    break
+                loads[b] -= sizes[i]
+                displaced.append(i)
+
+        # First-fit-decreasing the displaced items into any bin with room. The
+        # capacity check means an evicted item never returns to the bin that
+        # overflowed, so the result is guaranteed feasible.
+        for i in sorted(displaced, key=lambda i: -sizes[i]):
+            placed = False
+            for b in sorted(loads):
+                if loads[b] + sizes[i] <= cap + 1e-9:
+                    assignment[i] = b
+                    loads[b] += sizes[i]
+                    placed = True
+                    break
+            if not placed:
+                new_b = max(loads) + 1 if loads else 0
+                assignment[i] = new_b
+                loads[new_b] = sizes[i]
+
+        return problem.evaluate(Solution(repr=assignment, meta={"origin": "repair"}))
