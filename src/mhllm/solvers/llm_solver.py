@@ -40,8 +40,16 @@ class LLMMetaheuristic(Solver):
         modifier = ModificationAgent(self.backend)
         llm_calls = 0
 
+        # Trust counters: how many LLM calls silently fell back to a heuristic
+        # (parse failure) or needed feasibility repair. A run where these are 0
+        # genuinely used the model for every accepted solution.
+        fallbacks = 0
+        repairs = 0
+
         population = init.generate(problem, self.pop_size, seed=seed)
         llm_calls += self.pop_size
+        fallbacks += sum(1 for s in population if s.meta.get("fallback"))
+        repairs += sum(1 for s in population if s.meta.get("repaired"))
         best = min(population, key=lambda s: s.cost).copy()
         history = [(0, best.cost)]
 
@@ -53,6 +61,10 @@ class LLMMetaheuristic(Solver):
             for parent in population[:n_refine]:
                 child = modifier.modify(problem, parent, seed=seed + gen * 100 + len(refined))
                 llm_calls += 1
+                if child.meta.get("fallback"):
+                    fallbacks += 1
+                if child.meta.get("repaired"):
+                    repairs += 1
                 refined.append(child)
             population = refined + population[n_refine:]
 
@@ -66,5 +78,10 @@ class LLMMetaheuristic(Solver):
             best=best,
             wall_time_s=self._now() - start,
             history=history,
-            stats={"llm_calls": float(llm_calls), "generations": float(self.generations)},
+            stats={
+                "llm_calls": float(llm_calls),
+                "generations": float(self.generations),
+                "fallbacks": float(fallbacks),
+                "repairs": float(repairs),
+            },
         )

@@ -1,15 +1,18 @@
 """Run all solvers on a suite of bin-packing instances and print a summary.
 
-Offline by default (MockBackend). To use a real model:
+Offline by default (MockBackend). To use a real (but still free & local) model:
 
-    pip install anthropic
-    export ANTHROPIC_API_KEY=sk-...
-    python examples/run_benchmark.py --real
+    ollama pull qwen3:8b
+    python examples/run_benchmark.py --ollama
+
+This project is deliberately zero-cost: the only backends that can run are
+MockBackend (offline) and OllamaBackend (local). The paid Anthropic path is
+intentionally disabled, so there is no --real flag.
 
 Note: the mock LLM uses a first-fit-decreasing heuristic, so its numbers are a
-*floor* on what the real model can do, not a ceiling. The interesting research
-question is how much a real model improves over these baselines — run --real to
-find out.
+*floor* on what a real model can do, not a ceiling. The interesting research
+question is how much a real local model improves over these baselines — run
+--ollama to find out.
 """
 
 from __future__ import annotations
@@ -29,7 +32,6 @@ from mhllm.benchmark import format_table, run_benchmark, summarize
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--real", action="store_true", help="Use the Anthropic API backend.")
     parser.add_argument(
         "--ollama",
         action="store_true",
@@ -39,14 +41,13 @@ def main() -> None:
     parser.add_argument("--sizes", type=int, nargs="+", default=[15, 25, 40])
     args = parser.parse_args()
 
+    # Only two backends can ever run: local Ollama or the offline mock. The paid
+    # Anthropic backend is intentionally disabled (see agents/backend.py), so
+    # there is deliberately no CLI path to it.
     if args.ollama:
         from mhllm import OllamaBackend
 
         backend = OllamaBackend(model=args.model)
-    elif args.real:
-        from mhllm import AnthropicBackend
-
-        backend = AnthropicBackend()
     else:
         backend = MockBackend()
 

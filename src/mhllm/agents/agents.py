@@ -17,11 +17,14 @@ and fall back to a safe feasible solution if nothing parses.
 from __future__ import annotations
 
 import json
+import logging
 import random
 import re
 
 from ..problems.base import Problem, Solution
 from .backend import LLMBackend
+
+log = logging.getLogger("mhllm.agents")
 
 SYSTEM = (
     "You are an expert combinatorial optimization solver. You reason carefully "
@@ -37,28 +40,103 @@ def _payload(problem: Problem) -> str:
     return "```json\n" + json.dumps(data) + "\n```"
 
 
+def _coerce_bin_index(x) -> int | None:
+    """Coerce a single assignment entry to a non-negative bin index, or None.
+
+    A real model returns ints, but also sometimes integral floats (``2.0``) or
+    quoted digits (``"2"``). Accept those; reject bools (``True`` is an ``int``
+    subclass in Python and would slip through a naive ``isinstance`` check).
+    """
+    if isinstance(x, bool):
+        return None
+    if isinstance(x, int):
+        return x if x >= 0 else None
+    if isinstance(x, float):
+        return int(x) if x.is_integer() and x >= 0 else None
+    if isinstance(x, str) and x.strip().isdigit():
+        return int(x.strip())
+    return None
+
+
+def _validate(arr, n: int, *, max_bins: int | None = None) -> list[int] | None:
+    """Return a clean assignment of length ``n`` if ``arr`` qualifies, else None."""
+    if not isinstance(arr, list) or len(arr) != n:
+        return None
+    out: list[int] = []
+    for x in arr:
+        v = _coerce_bin_index(x)
+        if v is None or (max_bins is not None and v >= max_bins):
+            return None
+        out.append(v)
+    return out
+
+
+def _iter_json_objects(text: str):
+    """Yield balanced ``{...}`` substrings, so nested/fenced JSON still parses."""
+    depth, start = 0, -1
+    for i, ch in enumerate(text):
+        if ch == "{":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == "}" and depth > 0:
+            depth -= 1
+            if depth == 0 and start >= 0:
+                yield text[start : i + 1]
+                start = -1
+
+
 def _parse_assignment(text: str, n: int) -> list[int] | None:
-    """Best-effort extraction of an integer assignment list of length ``n``."""
-    # Try fenced JSON first, then the first {...} object, then a bare list.
-    candidates = re.findall(r"\{.*?\}", text, flags=re.DOTALL)
-    for c in candidates:
+    """Best-effort extraction of an integer assignment list of length ``n``.
+
+    Defensive by design — a local model may wrap JSON in prose, code fences, or
+    a chain-of-thought preamble. Strategy, in order:
+      1. Parse the whole (stripped) text as JSON.
+      2. Scan every balanced ``{...}`` object for an ``"assignment"`` key.
+      3. Fall back to the first bare ``[...]`` list whose values look like bin
+         indices (``< n``, so an echoed *sizes* list isn't mistaken for one).
+    Returns None when nothing parses; callers must treat None as a visible
+    failure, not silently substitute a heuristic without saying so.
+    """
+    if not text or not text.strip():
+        return None
+
+    stripped = text.strip()
+    try:
+        obj = json.loads(stripped)
+    except (json.JSONDecodeError, ValueError):
+        obj = None
+    res = _extract_from_obj(obj, n)
+    if res is not None:
+        return res
+
+    for chunk in _iter_json_objects(text):
         try:
-            obj = json.loads(c)
-        except json.JSONDecodeError:
+            obj = json.loads(chunk)
+        except (json.JSONDecodeError, ValueError):
             continue
-        if isinstance(obj, dict) and "assignment" in obj:
-            arr = obj["assignment"]
-            if isinstance(arr, list) and len(arr) == n and all(isinstance(x, int) for x in arr):
-                return arr
-    # Bare list fallback: [0, 1, 0, 2, ...]
-    m = re.search(r"\[[\d,\s]+\]", text)
-    if m:
+        res = _extract_from_obj(obj, n)
+        if res is not None:
+            return res
+
+    # Bare list fallback. Require values < n so an echoed item-*sizes* list
+    # (values often far larger than the bin count) isn't accepted as bins.
+    for m in re.finditer(r"\[[^\[\]]*\]", text, flags=re.DOTALL):
         try:
             arr = json.loads(m.group(0))
-            if len(arr) == n and all(isinstance(x, int) for x in arr):
-                return arr
-        except json.JSONDecodeError:
-            pass
+        except (json.JSONDecodeError, ValueError):
+            continue
+        res = _validate(arr, n, max_bins=n)
+        if res is not None:
+            return res
+    return None
+
+
+def _extract_from_obj(obj, n: int) -> list[int] | None:
+    if isinstance(obj, dict) and "assignment" in obj:
+        return _validate(obj["assignment"], n)
+    if isinstance(obj, list):
+        return _validate(obj, n)
     return None
 
 
@@ -82,11 +160,18 @@ class InitializationAgent:
             resp = self.backend.complete(prompt, system=SYSTEM, seed=seed + j)
             arr = _parse_assignment(resp.text, problem.instance.n)
             if arr is None:
+                log.warning(
+                    "[init] no parseable assignment from backend (member %d/%d); "
+                    "using random fallback. snippet=%r",
+                    j + 1, k, resp.text[:160],
+                )
                 sol = problem.random_solution(rng)  # safe fallback
+                sol.meta["fallback"] = "init_parse"
             else:
                 sol = problem.evaluate(Solution(repr=arr, meta={"origin": "init"}))
                 if not sol.feasible:
                     sol = RepairAgent(self.backend).repair(problem, sol, seed=seed + j)
+                    sol.meta["repaired"] = True
             pool.append(sol)
         return pool
 
@@ -109,10 +194,18 @@ class ModificationAgent:
         resp = self.backend.complete(prompt, system=SYSTEM, seed=seed)
         arr = _parse_assignment(resp.text, problem.instance.n)
         if arr is None:
-            return solution  # no valid proposal; keep the incumbent
+            log.warning(
+                "[modify] no parseable assignment from backend; keeping incumbent "
+                "(this LLM call produced nothing usable). snippet=%r",
+                resp.text[:160],
+            )
+            out = solution.copy()
+            out.meta["fallback"] = "modify_parse"
+            return out
         cand = problem.evaluate(Solution(repr=arr, meta={"origin": "modify"}))
         if not cand.feasible:
             cand = RepairAgent(self.backend).repair(problem, cand, seed=seed)
+            cand.meta["repaired"] = True
         return cand
 
 

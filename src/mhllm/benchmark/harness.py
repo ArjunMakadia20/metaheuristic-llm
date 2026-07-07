@@ -30,6 +30,8 @@ class RunRecord:
     gap: float  # (cost - lb) / lb, in fractional terms
     wall_time_s: float
     llm_calls: float
+    fallbacks: float = 0.0  # LLM calls that produced nothing parseable
+    repairs: float = 0.0  # infeasible model outputs that needed repair
 
 
 def run_benchmark(
@@ -57,6 +59,8 @@ def run_benchmark(
                         gap=gap,
                         wall_time_s=result.wall_time_s,
                         llm_calls=result.stats.get("llm_calls", 0.0),
+                        fallbacks=result.stats.get("fallbacks", 0.0),
+                        repairs=result.stats.get("repairs", 0.0),
                     )
                 )
     return records
@@ -77,6 +81,10 @@ def summarize(records: list[RunRecord]) -> list[dict]:
                 "mean_gap_pct": round(100 * statistics.mean(r.gap for r in rs), 2),
                 "feasible_rate": round(sum(r.feasible for r in rs) / len(rs), 3),
                 "mean_time_s": round(statistics.mean(r.wall_time_s for r in rs), 4),
+                # Total LLM calls that silently fell back to a heuristic. For a
+                # trustworthy --ollama run of the LLM solver this should be 0.
+                "fallbacks": int(sum(r.fallbacks for r in rs)),
+                "repairs": int(sum(r.repairs for r in rs)),
                 "runs": len(rs),
             }
         )
@@ -88,7 +96,7 @@ def format_table(rows: list[dict]) -> str:
     """Render a summary as a fixed-width text table (no dependencies)."""
     if not rows:
         return "(no results)"
-    cols = ["solver", "mean_cost", "mean_gap_pct", "feasible_rate", "mean_time_s", "runs"]
+    cols = ["solver", "mean_cost", "mean_gap_pct", "feasible_rate", "mean_time_s", "fallbacks", "repairs", "runs"]
     widths = {c: max(len(c), max(len(str(row[c])) for row in rows)) for c in cols}
     header = "  ".join(c.ljust(widths[c]) for c in cols)
     sep = "  ".join("-" * widths[c] for c in cols)

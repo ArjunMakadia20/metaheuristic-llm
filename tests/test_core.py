@@ -1,22 +1,39 @@
 """Tests that exercise every layer offline (no API key needed)."""
 
+import json
 import random
 
 import pytest
 
 from mhllm import (
+    AnthropicBackend,
     BinPacking,
     BinPackingInstance,
     GeneticAlgorithm,
     GreedySolver,
     LLMMetaheuristic,
     MockBackend,
+    OllamaBackend,
     SimulatedAnnealing,
     random_instance,
 )
 from mhllm.agents import InitializationAgent, ModificationAgent, RepairAgent
+from mhllm.agents.agents import _parse_assignment
+from mhllm.agents.backend import LLMBackend, LLMResponse
 from mhllm.benchmark import run_benchmark, summarize
 from mhllm.problems.base import Solution
+
+
+class _StubBackend(LLMBackend):
+    """Returns a fixed text regardless of prompt — for exercising parse paths."""
+
+    name = "stub"
+
+    def __init__(self, text: str):
+        self._text = text
+
+    def complete(self, prompt: str, *, system: str = "", seed: int = 0) -> LLMResponse:
+        return LLMResponse(text=self._text)
 
 
 @pytest.fixture
@@ -95,3 +112,108 @@ def test_benchmark_runs_and_summarizes():
     rows = summarize(records)
     assert all("mean_gap_pct" in r for r in rows)
     assert all(r["feasible_rate"] == 1.0 for r in rows)
+    # A trustworthy mock run never falls back or repairs.
+    assert all(r["fallbacks"] == 0 for r in rows)
+
+
+# --- zero-cost guarantee -------------------------------------------------
+def test_anthropic_backend_is_disabled():
+    with pytest.raises(RuntimeError, match="zero-cost"):
+        AnthropicBackend()
+
+
+# --- parsing robustness --------------------------------------------------
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ('{"assignment": [0,1,2,0,1,2]}', [0, 1, 2, 0, 1, 2]),
+        ("sure!\n```json\n{\"assignment\": [0,0,1,1,2,2]}\n```\nhope that helps", [0, 0, 1, 1, 2, 2]),
+        ('{"assignment": [0.0, 1.0, 2.0, 0.0, 1.0, 2.0]}', [0, 1, 2, 0, 1, 2]),  # integral floats
+        ('{"assignment": ["0","1","2","0","1","2"]}', [0, 1, 2, 0, 1, 2]),  # quoted digits
+        ("the answer is [0, 1, 2, 0, 1, 2] ok", [0, 1, 2, 0, 1, 2]),  # bare list
+        ('{"reasoning": "x", "assignment": [1,1,0,0,2,2]}', [1, 1, 0, 0, 2, 2]),  # extra keys
+    ],
+)
+def test_parse_assignment_extracts_valid(text, expected):
+    assert _parse_assignment(text, 6) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "   ",
+        "I cannot help with that.",
+        "{}",
+        '{"assignment": [0, 1]}',  # wrong length
+        '{"assignment": [true, false, true, false, true, false]}',  # bools are not bins
+        "the item sizes are [40, 60, 30, 70, 50, 20]",  # echoed sizes (values >= n) rejected
+    ],
+)
+def test_parse_assignment_rejects_bad(text):
+    assert _parse_assignment(text, 6) is None
+
+
+# --- visible-failure path (no silent degradation) ------------------------
+def test_modification_agent_flags_and_warns_on_unparseable(small_problem, caplog):
+    start = small_problem.random_solution(random.Random(0))
+    stub = _StubBackend("sorry, I can't produce that")
+    with caplog.at_level("WARNING", logger="mhllm.agents"):
+        out = ModificationAgent(stub).modify(small_problem, start, seed=0)
+    assert out.meta.get("fallback") == "modify_parse"  # tagged, not silent
+    assert "no parseable assignment" in caplog.text
+
+
+def test_llm_solver_counts_fallbacks(small_problem):
+    stub = _StubBackend("garbage with no assignment anywhere")
+    res = LLMMetaheuristic(backend=stub, pop_size=3, generations=2).solve(small_problem, seed=0)
+    assert res.stats["fallbacks"] > 0  # every call failed to parse -> visible in stats
+    assert res.feasible  # random fallback is still a feasible packing
+
+
+# --- Ollama backend: zero-cost, thinking disabled, visible on empty ------
+class _FakeResp:
+    def __init__(self, data: bytes):
+        self._data = data
+
+    def read(self):
+        return self._data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def test_ollama_uses_chat_endpoint_with_thinking_off(monkeypatch):
+    captured = {}
+
+    def fake_urlopen(req, timeout=None):
+        captured["url"] = req.full_url
+        captured["body"] = json.loads(req.data.decode())
+        return _FakeResp(
+            json.dumps(
+                {"message": {"content": '{"assignment": [0,1,2,0,1,2]}'}, "done_reason": "stop", "eval_count": 20}
+            ).encode()
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    resp = OllamaBackend().complete("prompt", system="sys", seed=1)
+
+    assert captured["url"].endswith("/api/chat")          # not /api/generate
+    assert captured["body"]["think"] is False             # top-level thinking switch
+    assert captured["body"]["options"]["num_predict"] == 1024  # runaway cap
+    assert resp.text == '{"assignment": [0,1,2,0,1,2]}'
+    assert resp.meta["empty"] is False
+
+
+def test_ollama_warns_visibly_on_empty_response(monkeypatch, caplog):
+    def fake_urlopen(req, timeout=None):
+        return _FakeResp(json.dumps({"message": {"content": "   "}, "done_reason": "stop"}).encode())
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    with caplog.at_level("WARNING", logger="mhllm.backend"):
+        resp = OllamaBackend().complete("prompt")
+    assert resp.meta["empty"] is True
+    assert "EMPTY" in caplog.text

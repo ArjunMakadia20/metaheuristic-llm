@@ -16,10 +16,12 @@ machinery (parsing, repair, benchmarking) is exercised end-to-end.
 from __future__ import annotations
 
 import json
-import os
+import logging
 import random
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+
+log = logging.getLogger("mhllm.backend")
 
 
 @dataclass
@@ -59,32 +61,31 @@ class MockBackend(LLMBackend):
 
 
 class AnthropicBackend(LLMBackend):
-    """Real backend using the Anthropic Messages API.
+    """Real backend using the Anthropic Messages API — INTENTIONALLY DISABLED.
 
-    Requires ``pip install anthropic`` and an ``ANTHROPIC_API_KEY`` env var.
-    Kept import-light so the package works without the SDK installed.
+    This project is committed to being zero-cost: the only live backend is
+    :class:`OllamaBackend` (local, free) and the only offline one is
+    :class:`MockBackend`. The Anthropic path is a paid API, so instantiation is
+    blocked. The class is kept purely as a design illustration of how a hosted
+    backend would slot into the same ``LLMBackend.complete`` interface — the
+    ``complete`` method below is never reachable because ``__init__`` raises.
     """
 
     name = "anthropic"
 
     def __init__(self, model: str = "claude-sonnet-4-6", max_tokens: int = 2048):
-        try:
-            import anthropic  # noqa: F401
-        except ImportError as e:  # pragma: no cover - only hit without the SDK
-            raise ImportError(
-                "The 'anthropic' package is required for AnthropicBackend. "
-                "Install it with: pip install anthropic"
-            ) from e
-        if not os.environ.get("ANTHROPIC_API_KEY"):
-            raise RuntimeError("Set the ANTHROPIC_API_KEY environment variable.")
+        raise RuntimeError(
+            "AnthropicBackend is intentionally disabled to keep this project "
+            "zero-cost. Use OllamaBackend (local) or MockBackend (offline) instead."
+        )
+
+    def complete(self, prompt: str, *, system: str = "", seed: int = 0) -> LLMResponse:  # pragma: no cover - unreachable illustration
+        # Unreachable: __init__ always raises. Shown only to document the shape
+        # a hosted-API backend would take.
         import anthropic
 
-        self._client = anthropic.Anthropic()
-        self.model = model
-        self.max_tokens = max_tokens
-
-    def complete(self, prompt: str, *, system: str = "", seed: int = 0) -> LLMResponse:  # pragma: no cover
-        msg = self._client.messages.create(
+        client = anthropic.Anthropic()
+        msg = client.messages.create(
             model=self.model,
             max_tokens=self.max_tokens,
             system=system or "You are an expert combinatorial optimization solver.",
@@ -125,29 +126,44 @@ class OllamaBackend(LLMBackend):
         model: str = "qwen3:8b",
         host: str = "http://localhost:11434",
         timeout: float = 120.0,
+        num_predict: int = 1024,
+        temperature: float = 0.4,
     ):
         self.model = model
         self.host = host.rstrip("/")
         self.timeout = timeout
+        # Hard cap on generated tokens. Even if a model ignored ``think=False``
+        # this bounds a runaway "thinking" transcript instead of letting it hang
+        # until the socket times out (which crashed the pre-fix benchmark).
+        self.num_predict = num_predict
+        self.temperature = temperature
 
     def complete(self, prompt: str, *, system: str = "", seed: int = 0) -> LLMResponse:
         import urllib.error
         import urllib.request
 
+        # Use /api/chat (not /api/generate): the chat endpoint reliably honors a
+        # top-level ``think: false`` for qwen3, while generate has been observed
+        # to ignore it and burn the whole token budget on hidden reasoning,
+        # returning an empty answer. See CLAUDE.md "thinking-mode fix".
         body = {
             "model": self.model,
-            "prompt": prompt,
-            "system": system or "You are an expert combinatorial optimization solver.",
+            "think": False,  # top-level, NOT inside options — this is the switch
             "stream": False,
+            "messages": [
+                {"role": "system", "content": system or "You are an expert combinatorial optimization solver."},
+                {"role": "user", "content": prompt},
+            ],
             "options": {
                 # Low temperature keeps the agent's proposals stable/parseable.
-                "temperature": 0.4,
+                "temperature": self.temperature,
                 "seed": seed,
+                "num_predict": self.num_predict,
             },
         }
         data = json.dumps(body).encode("utf-8")
         req = urllib.request.Request(
-            f"{self.host}/api/generate",
+            f"{self.host}/api/chat",
             data=data,
             headers={"Content-Type": "application/json"},
             method="POST",
@@ -155,17 +171,44 @@ class OllamaBackend(LLMBackend):
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.URLError as e:  # pragma: no cover - environment dependent
+        except urllib.error.HTTPError as e:  # pragma: no cover - environment dependent
+            detail = e.read().decode("utf-8", "replace")[:300]
             raise RuntimeError(
-                f"Could not reach Ollama at {self.host}. Is it running? "
-                f"Try 'ollama serve' or check the app is open. Original error: {e}"
+                f"Ollama returned HTTP {e.code} for {self.host}/api/chat. "
+                f"If it mentions 'think', your Ollama predates top-level thinking "
+                f"control — upgrade Ollama. Detail: {detail}"
+            ) from e
+        except (urllib.error.URLError, TimeoutError) as e:  # pragma: no cover - environment dependent
+            raise RuntimeError(
+                f"Could not reach Ollama at {self.host} within {self.timeout}s. "
+                f"Is it running ('ollama serve') and is the model pulled? "
+                f"Original error: {e}"
             ) from e
 
+        text = payload.get("message", {}).get("content", "") or ""
+        done_reason = payload.get("done_reason", "")
+        # Visible failure surface: an empty answer or a truncated-by-cap answer
+        # means this call did NOT usefully use the model. Never let that pass
+        # silently — the whole point of a --ollama run is that the model ran.
+        if not text.strip():
+            log.warning(
+                "Ollama returned an EMPTY response (done_reason=%r, eval_count=%s). "
+                "The agent will fall back to a heuristic for this call.",
+                done_reason, payload.get("eval_count", 0),
+            )
+        elif done_reason == "length":
+            log.warning(
+                "Ollama response hit the num_predict=%d cap (truncated). "
+                "The JSON may be incomplete; raise num_predict if this recurs.",
+                self.num_predict,
+            )
         return LLMResponse(
-            text=payload.get("response", ""),
+            text=text,
             meta={
                 "backend": "ollama",
                 "model": self.model,
+                "done_reason": done_reason,
+                "empty": not text.strip(),
                 "eval_count": payload.get("eval_count", 0),
                 "prompt_eval_count": payload.get("prompt_eval_count", 0),
             },
