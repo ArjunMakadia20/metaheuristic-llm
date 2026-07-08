@@ -124,11 +124,13 @@ call `_first_fit`) and need a branch for a new problem's construction heuristic.
 
 ## Current state / next steps
 
-_Updated 2026-07-08 (session 4: richer move set). On **`dev`** (do new work
-here; leave `main` untouched). This session added, on top of the single-merge
-move operator: the `empty` and `swap` move families, the state-aware
-`_move_prompt`, `sideways="concentrate"` acceptance, and opt-in `best-of-N`
-sampling — then benchmarked the whole thing on real qwen3:8b across 21 instances._
+_Updated 2026-07-08 (session 4: richer move set; session 5: operator probe). On
+**`dev`** (do new work here; leave `main` untouched). Session 4 added, on top of
+the single-merge move operator: the `empty` and `swap` move families, the
+state-aware `_move_prompt`, `sideways="concentrate"` acceptance, and opt-in
+`best-of-N` sampling — then benchmarked on real qwen3:8b across 21 instances.
+Session 5 probed whether the model actually *selects* good moves (see the probe
+subsection below) and fixed two prompt bugs it exposed._
 
 **Honest result: the LLM metaheuristic TIES greedy FFD — it does not beat it —
 on every FFD-beatable instance, with `fallbacks=0` throughout.** Measured on the
@@ -177,18 +179,64 @@ than beating it. This is a real, trustworthy negative result — do **not** repo
 it as a win. The mechanism ceiling (mock beats FFD on ~half the beatable set)
 shows the limit is the model, not the framework.
 
+### Operator probe: does qwen actually *select* good moves? (session 5)
+
+The tie could mean the model reasons well but has nothing to improve, or that it
+adds no intelligence and merely avoids harm. `examples/operator_probe.py`
+separates these: it scores the move operator on states that are NOT local optima
+(≥1 single bin-reducing move provably exists, by enumeration) against controls —
+`greedy` (best single move, upper bound), `random_unif` (uniform legal move),
+`random_fam` (uniform family then move), and the LLM in two prompt conditions:
+`llm_hint` (the deployed prompt, which pre-computes and *hands* the model a legal
+move) and `llm_raw` (bin loads + move menu only, no computed hints = the model's
+raw reasoning). Metric: fraction of states where the chosen move removes ≥1 bin.
+
+Two reproducible test sets, real qwen3:8b:
+
+```
+empty-improving set (40 states)      merge-improving set (25 states)
+picker        hit_rate  rejected     picker        hit_rate  rejected
+greedy         1.000       0         greedy         1.000       0
+random_unif    0.075       -         random_unif    0.120       -
+random_fam     0.500       -         random_fam     0.640       -
+llm_hint       1.000       0         llm_hint       0.960       1
+llm_raw        0.000      40         llm_raw        0.040      24
+```
+
+**Finding: qwen3:8b's raw move selection adds no intelligence — it is far *worse*
+than random.** With hints removed it picks an improving move ~1/65 times
+(0.000 / 0.040); the other ~98% are capacity-violating moves the code rejects. It
+anchors on "merge two bins" and does not check that the loads fit — so it fails
+even on the merge set where a legal improving merge exists. The deployed
+operator's competence (0.96–1.0) comes **entirely from the code-computed hint**
+that identifies a legal move and tells the model to emit it; the LLM is a
+*transcriber* of the code's reasoning, not a move-reasoner. `fallbacks≈0`
+throughout, so this isn't a parse artefact — the model genuinely emitted these
+(illegal) moves.
+
+**Two prompt bugs the probe exposed (now fixed):** (1) `_move_payload` shipped
+`"respond_with": "merge"` in the JSON block — literally instructing the model to
+emit a merge — which biased it toward merges regardless of the recommendation;
+now `"one_move"`. (2) `_move_hints` only checked the *lightest* bin for
+emptyability, so it wrongly reported "nothing emptyable" when another bin was
+redistributable; now it scans all bins. Both changed the deployed prompt, so the
+n=21 FFD sweep above predates them — the structural swap→empty finding is
+unaffected (FFD packings still have no single-empty move), but the exact FFD tie
+numbers should be re-confirmed under the fixed prompt as a follow-up.
+
 **Next steps, highest-leverage first:**
+- **A larger local model** (e.g. 14B/32B via Ollama, still zero-cost) rerun of
+  `operator_probe.py` is now the single most decisive experiment: the probe shows
+  qwen:8b's raw move selection is worse than random, and the mock proves the
+  method works — so the open question "is it the model or the method?" reduces to
+  "does raw hit-rate rise with model size?" One `--model` swap answers it.
+- **Re-confirm the FFD tie** under the fixed prompt (`bench_beatable.py
+  --backend ollama`), since the n=21 sweep predates the two prompt fixes.
 - **Don't hand qwen the answer.** It is tempting to precompute the winning
   swap→empty in code and have the model "pick" it, but that fakes an LLM win
-  (the task/CLAUDE zero-fake rule). Any next step must keep the model genuinely
-  choosing.
-- **A larger local model** (e.g. a 14B/32B via Ollama, still zero-cost) is the
-  most direct test of "is it the model or the method?" — the mock proves the
-  method beats FFD on ~half the beatable set, so a stronger model is the honest
-  lever.
-- **Fairer operator benchmark**: score the operator on "improve a random k-bin
-  packing" (where single improving moves exist), not only "beat FFD from its
-  local optimum," to show where LLM move-selection *does* add value.
+  (the zero-fake rule). Any next step must keep the model genuinely choosing —
+  and the probe shows that today the *deployed* operator already leans hard on
+  code-computed hints, so be honest about how much is model vs. prompt.
 - **Second problem domain** (TSP/knapsack): bin packing's FFD is an unusually
   hard baseline (a strong single-move local optimum). A domain where the greedy
   baseline is weaker may show the LLM operator in a better light.
@@ -198,5 +246,7 @@ instances (where `ga < ffd`) and prints per-instance + aggregate tables with the
 `fallbacks`/`repairs` columns and a `beats_ffd` count. `--backend ollama` gives
 the real qwen3:8b numbers (ties FFD, 0 wins); `--backend mock` gives the
 mechanism ceiling (beats FFD on ~half — the framework is capable, the 8B model is
-the limit). `examples/quick_bench.py --backend ollama` still does a single
-instance vs all baselines.
+the limit). `examples/operator_probe.py [--set random|merge]` isolates the
+model's move-selection quality vs random/greedy controls with hints on/off (the
+session-5 result above). `examples/quick_bench.py --backend ollama` still does a
+single instance vs all baselines.

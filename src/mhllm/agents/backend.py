@@ -58,7 +58,7 @@ class MockBackend(LLMBackend):
         # exists, else empty the lightest redistributable bin, else a legal swap,
         # else a harmless no-op. Every branch is well-formed JSON, so the
         # move-parsing/applying machinery is exercised with no parse fallback.
-        if payload and payload.get("respond_with") == "merge" and "sizes" in payload:
+        if payload and payload.get("respond_with") == "one_move" and "sizes" in payload:
             assignment = payload.get("assignment", [])
             sizes, cap = payload["sizes"], payload["capacity"]
             merge = _mock_merge(assignment, sizes, cap)

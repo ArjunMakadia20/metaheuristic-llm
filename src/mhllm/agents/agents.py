@@ -208,25 +208,30 @@ def _bin_report(problem: Problem, repr: list[int]) -> tuple[int, str]:
 def _move_payload(problem: Problem, solution: Solution) -> str:
     """Machine-readable block for move mode: instance + current assignment.
 
-    Includes the current ``assignment`` (so the offline MockBackend can compute a
-    valid merge) and a ``respond_with`` marker signalling the expected shape.
+    Includes the current ``assignment`` (so the offline MockBackend can pick a
+    move) and a neutral ``respond_with`` marker. IMPORTANT: this marker must NOT
+    name a specific move family — an earlier value of ``"merge"`` biased the real
+    model into emitting merges regardless of the prompt's actual recommendation.
     """
     data = {
         "sizes": problem.instance.sizes,
         "capacity": problem.instance.capacity,
         "assignment": list(solution.repr),
-        "respond_with": "merge",
+        "respond_with": "one_move",
     }
     return "```json\n" + json.dumps(data) + "\n```"
 
 
-def _move_hints(problem: Problem, repr_: list[int]) -> tuple[list[tuple[int, int]], int, bool]:
+def _move_hints(problem: Problem, repr_: list[int]) -> tuple[list[tuple[int, int]], int, int | None]:
     """Derived facts the model needs but a small model computes unreliably itself.
 
-    Returns ``(mergeable_pairs, lightest_bin, lightest_directly_emptyable)``. This
-    is *state*, not the decision: the arithmetic (which pairs actually fit, whether
-    the lightest bin's items fit the remaining gaps) is exactly what an 8B model
-    gets wrong, so we hand it the correct facts and let it choose the move.
+    Returns ``(mergeable_pairs, lightest_bin, empty_target)`` where ``empty_target``
+    is an emptyable bin (its items all fit into the other bins' gaps), searched
+    lightest-first, or ``None`` if no single bin can be emptied. This is *state*,
+    not the decision: the arithmetic (which pairs actually fit, which bin can be
+    redistributed away) is exactly what an 8B model gets wrong, so we hand it the
+    correct facts and let it choose the move. Checking *every* bin — not just the
+    lightest — matters: the redistributable bin is often not the lightest one.
     """
     sizes = problem.instance.sizes
     cap = problem.instance.capacity
@@ -241,15 +246,34 @@ def _move_hints(problem: Problem, repr_: list[int]) -> tuple[list[tuple[int, int
         if loads[i] + loads[j] <= cap + 1e-9
     ]
     lightest = min(loads, key=lambda b: loads[b])
-    emptyable = _redistribute_bin(repr_, sizes, cap, lightest) is not None
-    return mergeable, lightest, emptyable
+    empty_target = None
+    for b in sorted(loads, key=lambda b: loads[b]):  # lightest-first, but check all
+        if _redistribute_bin(repr_, sizes, cap, b) is not None:
+            empty_target = b
+            break
+    return mergeable, lightest, empty_target
 
 
-def _move_prompt(problem: Problem, solution: Solution) -> str:
-    """Build the move-mode prompt: instance, per-bin loads, derived hints, menu."""
+def _move_prompt(problem: Problem, solution: Solution, *, hints: bool = True) -> str:
+    """Build the move-mode prompt: instance, per-bin loads, derived hints, menu.
+
+    ``hints=True`` (deployed default) leads with a computed SITUATION — which
+    pairs are legally mergeable, whether the lightest bin is emptyable, or the
+    blocking item and largest gap. ``hints=False`` gives only the bin report and
+    the move menu, so a probe can measure the model's *raw* move-selection
+    reasoning without the code doing the arithmetic for it.
+    """
     cap = problem.instance.capacity
     n_bins, report = _bin_report(problem, solution.repr)
-    mergeable, lightest, emptyable = _move_hints(problem, solution.repr)
+
+    if not hints:
+        situation = (
+            "Choose ONE move that reduces the number of bins (or sets up a later "
+            "reduction). Reason about the loads above yourself."
+        )
+        return _render_move_prompt(problem, solution, n_bins, report, situation, cap)
+
+    mergeable, lightest, empty_target = _move_hints(problem, solution.repr)
 
     if mergeable:
         pairs = ", ".join(f"[{i}, {j}]" for i, j in mergeable[:6])
@@ -257,11 +281,11 @@ def _move_prompt(problem: Problem, solution: Solution) -> str:
             f"These bin pairs CAN be merged right now (their loads sum to <= "
             f"{cap:g}): {pairs}. Pick one and respond with a 'merge'."
         )
-    elif emptyable:
+    elif empty_target is not None:
         situation = (
-            f"No two bins can be merged directly. BUT bin {lightest} (the lightest) "
-            f"can be emptied: its items fit into the other bins' free space. Respond "
-            f'{{"empty": {lightest}}}.'
+            f"No two bins can be merged directly. BUT bin {empty_target} can be "
+            f"emptied: its items all fit into the other bins' free space. Respond "
+            f'{{"empty": {empty_target}}}.'
         )
     else:
         # Concrete swap guidance: name the blocking item (the lightest bin's
@@ -287,6 +311,11 @@ def _move_prompt(problem: Problem, solution: Solution) -> str:
             f"Consolidation takes several moves."
         )
 
+    return _render_move_prompt(problem, solution, n_bins, report, situation, cap)
+
+
+def _render_move_prompt(problem, solution, n_bins, report, situation, cap) -> str:
+    """Assemble the shared move-prompt body (instance, loads, SITUATION, menu)."""
     return (
         f"{problem.describe()}\n\n"
         f"CURRENT SOLUTION uses {n_bins} bins. Bin loads (lightest first):\n"
