@@ -271,13 +271,20 @@ def four_bins():
         ('{"reason": "x", "merge": [1, 0]}', ("merge", (1, 0))),
         ('{"move": {"item": 3, "to": 1}}', ("move", (3, 1))),
         ('{"move": {"item": "2", "to": "0"}}', ("move", (2, 0))),  # quoted digits coerced
+        ('{"empty": 2}', ("empty", (2,))),  # redistribute a whole bin
+        ('{"reason": "lightest", "empty": "0"}', ("empty", (0,))),  # quoted digit coerced
+        ('{"swap": [1, 4]}', ("swap", (1, 4))),  # exchange two items
     ],
 )
 def test_parse_move_extracts_valid(text, expected):
     assert _parse_move(text) == expected
 
 
-@pytest.mark.parametrize("text", ["", "   ", "no json here", "{}", '{"merge": [1]}', '{"merge": [1,2,3]}'])
+@pytest.mark.parametrize(
+    "text",
+    ["", "   ", "no json here", "{}", '{"merge": [1]}', '{"merge": [1,2,3]}',
+     '{"swap": [1]}', '{"empty": [1, 2]}'],  # empty takes a scalar, swap a pair
+)
 def test_parse_move_rejects_bad(text):
     assert _parse_move(text) is None
 
@@ -317,6 +324,53 @@ def test_apply_item_move_valid(four_bins):
     assert new.repr[2] == 0
 
 
+def test_apply_swap_valid_is_cost_neutral(four_bins):
+    prob, sol = four_bins  # singletons 40,60,30,70 in bins 0,1,2,3
+    new, status = _apply_move(prob, sol, ("swap", (0, 2)))  # exchange 40 and 30
+    assert status == "applied"
+    assert new.feasible
+    assert new.cost == sol.cost  # swap never changes the bin count
+    assert new.repr[0] == 2 and new.repr[2] == 0  # items exchanged bins
+
+
+def test_apply_swap_rejects_overflow():
+    # bin 0 = {70,10}=80, bin 1 = {50,50}=100. Swapping the 70 for a 50 overflows bin 1.
+    prob = BinPacking(BinPackingInstance(sizes=[70, 10, 50, 50], capacity=100.0))
+    sol = prob.evaluate(Solution(repr=[0, 0, 1, 1]))
+    new, status = _apply_move(prob, sol, ("swap", (0, 2)))  # bin1: 100-50+70=120 > 100
+    assert new is None
+    assert status == "exceeds_capacity"
+
+
+def test_apply_empty_redistributes_and_drops_a_bin():
+    # Three bins of load 60, no pair merges (60+60>100), but bin 2's items (35,25)
+    # scatter into the gaps of bins 0 and 1 — the move a single merge can't make.
+    prob = BinPacking(BinPackingInstance(sizes=[60, 60, 35, 25], capacity=100.0))
+    sol = prob.evaluate(Solution(repr=[0, 1, 2, 2]))
+    assert sol.cost == 3.0
+    # No wholesale merge is possible here.
+    for pair in [(0, 1), (0, 2), (1, 2)]:
+        _, why = _apply_move(prob, sol, ("merge", pair))
+        assert why == "exceeds_capacity"
+    new, status = _apply_move(prob, sol, ("empty", (2,)))
+    assert status == "applied"
+    assert new.feasible
+    assert new.cost == 2.0  # bin 2 emptied by redistribution
+    assert 2 not in set(new.repr)
+
+
+def test_apply_empty_rejects_when_items_do_not_fit(four_bins):
+    prob, sol = four_bins  # singletons; emptying bin 3 (70) needs 70 of free room somewhere
+    # bins 0,1,2 hold 40,60,30 -> free 60,40,70. 70 fits into bin 2 (free 70), so
+    # emptying bin 3 actually succeeds. Emptying bin 1 (60) also fits. Use a tight case:
+    prob2 = BinPacking(BinPackingInstance(sizes=[80, 80, 30, 30], capacity=100.0))
+    sol2 = prob2.evaluate(Solution(repr=[0, 1, 2, 2]))  # bin2 = {30,30}=60
+    # Emptying bin 0 (item 80) needs 80 of contiguous free room; bins 1,2 have free 20,40. Fails.
+    new, status = _apply_move(prob2, sol2, ("empty", (0,)))
+    assert new is None
+    assert status == "no_room"
+
+
 def test_modification_move_mode_applies_merge(four_bins):
     prob, sol = four_bins
     agent = ModificationAgent(_StubBackend('{"merge": [2, 3]}'), mode="move")  # 30 + 70 = 100
@@ -353,6 +407,27 @@ def test_move_operator_consolidates_suboptimal_offline(four_bins):
     out = agent.modify(prob, sol, seed=0)
     assert out.feasible
     assert out.cost < sol.cost  # genuinely fewer bins
+
+
+def test_apply_empty_rejects_unknown_bin(four_bins):
+    prob, sol = four_bins
+    new, status = _apply_move(prob, sol, ("empty", (99,)))
+    assert new is None
+    assert status == "unknown_bin"
+
+
+def test_move_operator_empties_bin_offline_when_no_merge():
+    # No two bins merge (all load 60), but bin 2's items scatter into the gaps.
+    # The move-aware MockBackend must fall through merge -> empty and consolidate,
+    # with no parse fallback.
+    prob = BinPacking(BinPackingInstance(sizes=[60, 60, 35, 25], capacity=100.0))
+    sol = prob.evaluate(Solution(repr=[0, 1, 2, 2]))
+    agent = ModificationAgent(MockBackend(), mode="move")
+    out = agent.modify(prob, sol, seed=0)
+    assert out.feasible
+    assert out.cost == 2.0
+    assert out.meta.get("move_kind") == "empty"
+    assert out.meta.get("fallback") is None
 
 
 def test_invalid_modify_mode_raises():

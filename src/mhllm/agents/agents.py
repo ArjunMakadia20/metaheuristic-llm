@@ -221,7 +221,20 @@ def _move_payload(problem: Problem, solution: Solution) -> str:
 
 
 def _extract_move_from_obj(obj):
-    """Pull a ('merge', (i, j)) or ('move', (item, to)) tuple out of a JSON object."""
+    """Pull one move tuple out of a JSON object, or None.
+
+    Recognised move families (checked in priority order):
+
+    * ``("merge", (i, j))``  from ``{"merge": [i, j]}`` — empty bin j into bin i.
+    * ``("empty", (b,))``    from ``{"empty": b}`` — redistribute bin b's items
+      into the OTHER existing bins (a compound, count-dropping move applied in
+      code). The single-integer output a small model can't botch.
+    * ``("swap", (a, b))``   from ``{"swap": [a, b]}`` — exchange items a and b,
+      which sit in different bins. A cost-neutral plateau move that reshuffles
+      free space so a subsequent ``empty``/``merge`` becomes possible — the key
+      to escaping FFD's single-move local optimum.
+    * ``("move", (item, to))`` from ``{"move": {"item": k, "to": j}}`` — relocate.
+    """
     if not isinstance(obj, dict):
         return None
     if "merge" in obj:
@@ -230,6 +243,16 @@ def _extract_move_from_obj(obj):
             i, j = _coerce_bin_index(arr[0]), _coerce_bin_index(arr[1])
             if i is not None and j is not None:
                 return ("merge", (i, j))
+    if "empty" in obj:
+        b = _coerce_bin_index(obj["empty"])
+        if b is not None:
+            return ("empty", (b,))
+    if "swap" in obj:
+        arr = obj["swap"]
+        if isinstance(arr, list) and len(arr) == 2:
+            a, b = _coerce_bin_index(arr[0]), _coerce_bin_index(arr[1])
+            if a is not None and b is not None:
+                return ("swap", (a, b))
     if isinstance(obj.get("move"), dict):
         mv = obj["move"]
         k, j = _coerce_bin_index(mv.get("item")), _coerce_bin_index(mv.get("to"))
@@ -261,14 +284,50 @@ def _parse_move(text: str):
     return None
 
 
+def _redistribute_bin(repr_: list[int], sizes, cap: float, target: int) -> list[int] | None:
+    """Empty ``target`` by packing its items into the OTHER existing bins.
+
+    Deterministic first-fit-decreasing (largest item first, into the fullest bin
+    that still has room). No new bin is ever opened, so a success strictly drops
+    the bin count. Returns the new assignment, or None if any item cannot be
+    placed without exceeding capacity.
+    """
+    loads: dict[int, float] = {}
+    members: list[int] = []
+    for i, b in enumerate(repr_):
+        loads[b] = loads.get(b, 0.0) + sizes[i]
+        if b == target:
+            members.append(i)
+    others = [b for b in loads if b != target]
+    if not members or not others:
+        return None
+    new = list(repr_)
+    # Largest items first; each into the fullest feasible bin (best-fit-decreasing),
+    # which tends to close gaps tightly and leaves the most room for the rest.
+    for it in sorted(members, key=lambda i: -sizes[i]):
+        dest = None
+        for b in sorted(others, key=lambda b: -loads[b]):
+            if loads[b] + sizes[it] <= cap + 1e-9:
+                dest = b
+                break
+        if dest is None:
+            return None
+        loads[dest] += sizes[it]
+        new[it] = dest
+    return new
+
+
 def _apply_move(problem: Problem, solution: Solution, move) -> tuple[Solution | None, str]:
     """Validate and apply a move in code; feasibility is guaranteed by construction.
 
     Returns ``(new_solution, "applied")`` if the move is legal, else
     ``(None, reason)`` where reason is one of ``same_bin``, ``unknown_bin``,
-    ``exceeds_capacity``, ``bad_item``, ``no_op``. Because the capacity check
-    happens here, the model can never produce an infeasible full solution — the
-    core advantage of move mode over re-emitting a whole assignment.
+    ``exceeds_capacity``, ``bad_item``, ``no_op``, ``no_room``. Because every
+    capacity check happens here, the model can never produce an infeasible full
+    solution — the core advantage of move mode over re-emitting a whole
+    assignment. The richer families (``swap``, ``empty``) let the search escape
+    the single-merge local optimum that FFD sits in: a cost-neutral ``swap``
+    reshuffles free space, and ``empty`` then redistributes a whole bin away.
     """
     kind, data = move
     sizes = problem.instance.sizes
@@ -287,6 +346,27 @@ def _apply_move(problem: Problem, solution: Solution, move) -> tuple[Solution | 
         if loads[i] + loads[j] > cap + 1e-9:
             return None, "exceeds_capacity"
         new = [i if b == j else b for b in repr_]  # empty bin j into bin i
+    elif kind == "empty":
+        (b,) = data
+        if b not in loads:
+            return None, "unknown_bin"
+        new = _redistribute_bin(repr_, sizes, cap, b)
+        if new is None:
+            return None, "no_room"
+    elif kind == "swap":
+        a, b = data
+        if not (0 <= a < len(repr_)) or not (0 <= b < len(repr_)):
+            return None, "bad_item"
+        ba, bb = repr_[a], repr_[b]
+        if ba == bb:
+            return None, "same_bin"
+        # Exchange items a and b; both destination bins must stay within capacity.
+        if loads[ba] - sizes[a] + sizes[b] > cap + 1e-9:
+            return None, "exceeds_capacity"
+        if loads[bb] - sizes[b] + sizes[a] > cap + 1e-9:
+            return None, "exceeds_capacity"
+        new = list(repr_)
+        new[a], new[b] = bb, ba
     else:  # "move"
         k, j = data
         if not (0 <= k < len(repr_)):
@@ -337,14 +417,24 @@ class ModificationAgent:
             f"{problem.describe()}\n\n"
             f"CURRENT SOLUTION uses {n_bins} bins. Bin loads (lightest first):\n"
             f"{report}\n\n"
-            f"Choose ONE move that keeps every bin within capacity {cap:g} and helps "
-            f"reduce the number of bins. Prefer merging two bins whose loads sum to "
-            f"<= {cap:g}: all items of one then move into the other, emptying a bin.\n\n"
-            f"Respond with ONLY one JSON object, no prose, in one of these forms:\n"
-            f'  {{"merge": [i, j]}}                combine bin j into bin i (needs load[i]+load[j] <= {cap:g})\n'
-            f'  {{"move": {{"item": k, "to": j}}}}    move item k into bin j\n\n'
-            f"Example: if bin 4 has load 30 and bin 1 has load 60, then 30 + 60 = 90 "
-            f'<= {cap:g}, so respond {{"merge": [1, 4]}}.\n\n'
+            f"Choose ONE move. Every move is checked against capacity {cap:g} in code, "
+            f"so an illegal move is simply rejected — aim for a LEGAL, USEFUL one.\n\n"
+            f"Move menu (respond with ONLY one of these JSON objects, no prose):\n"
+            f'  {{"merge": [i, j]}}   empty bin j into bin i. Legal only if '
+            f"load[i]+load[j] <= {cap:g}. Drops the bin count by 1.\n"
+            f'  {{"empty": b}}        redistribute ALL of bin b\'s items across the '
+            f"other bins' free space. Best on the LIGHTEST bin. Drops the count by 1 "
+            f"if its items fit in the gaps elsewhere.\n"
+            f'  {{"swap": [a, b]}}    exchange item a and item b (they must be in '
+            f"different bins). The count stays the same, but it moves free space "
+            f"around so that a later 'empty' or 'merge' becomes possible.\n"
+            f'  {{"move": {{"item": k, "to": j}}}}   move item k into bin j.\n\n'
+            f"STRATEGY: if no two bins merge directly, use 'empty' on the lightest "
+            f"bin. If that won't fit either, 'swap' a large item out of a nearly-full "
+            f"bin for a small item elsewhere to open a gap, then a later turn can "
+            f"'empty' the freed bin. Consolidation may take several moves.\n\n"
+            f"Example: bin 4 has load 30 and bin 1 has load 60; 30 + 60 = 90 <= "
+            f'{cap:g}, so respond {{"merge": [1, 4]}}.\n\n'
             f"{_move_payload(problem, solution)}"
         )
         resp = self.backend.complete(prompt, system=SYSTEM_MOVE, seed=seed)
