@@ -68,13 +68,22 @@ class LLMMetaheuristic(Solver):
         generations: int = 8,
         modify_mode: str = "move",
         sideways: str = "concentrate",
+        samples_per_move: int = 1,
     ):
         if sideways not in ("plateau", "concentrate"):
             raise ValueError(f"sideways must be 'plateau' or 'concentrate', got {sideways!r}")
+        if samples_per_move < 1:
+            raise ValueError(f"samples_per_move must be >= 1, got {samples_per_move}")
         self.backend = backend or MockBackend()
         self.pop_size = pop_size
         self.generations = generations
         self.modify_mode = modify_mode
+        # Best-of-N sampling: draw this many candidate moves from the model per
+        # step and keep the best one it produced (lowest cost, then highest fill
+        # concentration). The model still generates every candidate — this only
+        # picks among the model's own proposals — so the trust metrics stay honest
+        # while filtering out its frequent unproductive/illegal moves.
+        self.samples_per_move = samples_per_move
         # How equal-cost (sideways) moves are accepted in move mode:
         #   "plateau"     — accept any non-worsening feasible move (pure plateau walk).
         #   "concentrate" — accept a sideways move only if it raises the packing's
@@ -120,8 +129,9 @@ class LLMMetaheuristic(Solver):
             n_refine = max(1, self.pop_size // 3)
             refined = []
             for parent in population[:n_refine]:
-                child = modifier.modify(problem, parent, seed=seed + gen * 100 + len(refined))
-                llm_calls += 1
+                base = seed + gen * 100 + len(refined) * 10
+                child = self._best_of_n(modifier, problem, parent, base)
+                llm_calls += self.samples_per_move
                 if child.meta.get("fallback"):
                     fallbacks += 1
                 if child.meta.get("repaired"):
@@ -171,3 +181,24 @@ class LLMMetaheuristic(Solver):
                 "moves_rejected": float(moves_rejected),
             },
         )
+
+    def _best_of_n(self, modifier, problem: Problem, parent: Solution, base_seed: int) -> Solution:
+        """Draw ``samples_per_move`` candidate moves and return the best one.
+
+        Ranking: feasible first, then fewer bins, then higher fill concentration
+        (which favours a move that opens room for a later consolidation over an
+        inert one). With ``samples_per_move == 1`` this is exactly a single
+        ``modifier.modify`` call, so default behaviour is unchanged.
+        """
+        best = None
+        best_key = None
+        for s in range(self.samples_per_move):
+            cand = modifier.modify(problem, parent, seed=base_seed + s)
+            key = (
+                0 if cand.feasible else 1,
+                cand.cost,
+                -_concentration(problem, cand.repr),
+            )
+            if best_key is None or key < best_key:
+                best, best_key = cand, key
+        return best
