@@ -440,6 +440,24 @@ def test_invalid_sideways_rule_raises():
         LLMMetaheuristic(backend=MockBackend(), sideways="nonsense")
 
 
+def test_invalid_samples_per_move_raises():
+    with pytest.raises(ValueError, match="samples_per_move must be"):
+        LLMMetaheuristic(backend=MockBackend(), samples_per_move=0)
+
+
+def test_best_of_n_counts_every_sample_as_an_llm_call():
+    # samples_per_move=3 must bill 3 calls per modify step, and stay feasible.
+    prob = random_instance(15, capacity=100.0, seed=80)
+    one = LLMMetaheuristic(backend=MockBackend(), pop_size=6, generations=4,
+                           modify_mode="move", samples_per_move=1).solve(prob, seed=0)
+    three = LLMMetaheuristic(backend=MockBackend(), pop_size=6, generations=4,
+                             modify_mode="move", samples_per_move=3).solve(prob, seed=0)
+    assert three.feasible
+    # init calls (pop_size) are shared; the extra come from 3x per modify step.
+    assert three.stats["llm_calls"] > one.stats["llm_calls"]
+    assert three.stats["fallbacks"] == 0.0
+
+
 @pytest.mark.parametrize("rule", ["plateau", "concentrate"])
 def test_llm_solver_both_acceptance_rules_stay_feasible_and_honest(rule):
     prob = random_instance(18, capacity=100.0, seed=201)
