@@ -155,4 +155,4 @@ pytest -q   # 73 tests, all offline (no Ollama or network needed)
 
 ## License
 
-MIT
+[Apache License 2.0](LICENSE)
