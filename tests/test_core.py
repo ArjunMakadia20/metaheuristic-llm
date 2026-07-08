@@ -433,3 +433,18 @@ def test_move_operator_empties_bin_offline_when_no_merge():
 def test_invalid_modify_mode_raises():
     with pytest.raises(ValueError, match="mode must be"):
         ModificationAgent(MockBackend(), mode="nonsense")
+
+
+def test_invalid_sideways_rule_raises():
+    with pytest.raises(ValueError, match="sideways must be"):
+        LLMMetaheuristic(backend=MockBackend(), sideways="nonsense")
+
+
+@pytest.mark.parametrize("rule", ["plateau", "concentrate"])
+def test_llm_solver_both_acceptance_rules_stay_feasible_and_honest(rule):
+    prob = random_instance(18, capacity=100.0, seed=201)
+    res = LLMMetaheuristic(backend=MockBackend(), pop_size=6, generations=6,
+                           modify_mode="move", sideways=rule).solve(prob, seed=0)
+    assert res.feasible
+    assert res.stats["fallbacks"] == 0.0  # offline mock never falls back
+    assert res.cost <= GreedySolver().solve(prob).cost  # never worse than greedy

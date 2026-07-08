@@ -220,6 +220,88 @@ def _move_payload(problem: Problem, solution: Solution) -> str:
     return "```json\n" + json.dumps(data) + "\n```"
 
 
+def _move_hints(problem: Problem, repr_: list[int]) -> tuple[list[tuple[int, int]], int, bool]:
+    """Derived facts the model needs but a small model computes unreliably itself.
+
+    Returns ``(mergeable_pairs, lightest_bin, lightest_directly_emptyable)``. This
+    is *state*, not the decision: the arithmetic (which pairs actually fit, whether
+    the lightest bin's items fit the remaining gaps) is exactly what an 8B model
+    gets wrong, so we hand it the correct facts and let it choose the move.
+    """
+    sizes = problem.instance.sizes
+    cap = problem.instance.capacity
+    loads: dict[int, float] = {}
+    for i, b in enumerate(repr_):
+        loads[b] = loads.get(b, 0.0) + sizes[i]
+    bins = sorted(loads)
+    mergeable = [
+        (i, j)
+        for a, i in enumerate(bins)
+        for j in bins[a + 1 :]
+        if loads[i] + loads[j] <= cap + 1e-9
+    ]
+    lightest = min(loads, key=lambda b: loads[b])
+    emptyable = _redistribute_bin(repr_, sizes, cap, lightest) is not None
+    return mergeable, lightest, emptyable
+
+
+def _move_prompt(problem: Problem, solution: Solution) -> str:
+    """Build the move-mode prompt: instance, per-bin loads, derived hints, menu."""
+    cap = problem.instance.capacity
+    n_bins, report = _bin_report(problem, solution.repr)
+    mergeable, lightest, emptyable = _move_hints(problem, solution.repr)
+
+    if mergeable:
+        pairs = ", ".join(f"[{i}, {j}]" for i, j in mergeable[:6])
+        situation = (
+            f"These bin pairs CAN be merged right now (their loads sum to <= "
+            f"{cap:g}): {pairs}. Pick one and respond with a 'merge'."
+        )
+    elif emptyable:
+        situation = (
+            f"No two bins can be merged directly. BUT bin {lightest} (the lightest) "
+            f"can be emptied: its items fit into the other bins' free space. Respond "
+            f'{{"empty": {lightest}}}.'
+        )
+    else:
+        # Concrete swap guidance: name the blocking item (the lightest bin's
+        # largest) and the biggest gap currently available to receive it. These
+        # are facts derived from the loads above; the model still chooses the swap.
+        sizes = problem.instance.sizes
+        loads: dict[int, float] = {}
+        members: dict[int, list[int]] = {}
+        for i, b in enumerate(solution.repr):
+            loads[b] = loads.get(b, 0.0) + sizes[i]
+            members.setdefault(b, []).append(i)
+        blocker = max(members[lightest], key=lambda i: sizes[i])
+        others = [b for b in loads if b != lightest]
+        gap_bin = max(others, key=lambda b: cap - loads[b])
+        gap = cap - loads[gap_bin]
+        situation = (
+            f"No two bins merge and no bin can be emptied yet. To empty bin "
+            f"{lightest} (lightest) its biggest item — item {blocker} (size "
+            f"{sizes[blocker]:g}) — needs a home, but the largest free gap elsewhere "
+            f"is only {gap:g} (bin {gap_bin}). Do a 'swap' that grows some bin's free "
+            f"space to at least {sizes[blocker]:g} (swap a big item out of a fuller "
+            f"bin for a smaller one), so a later turn can 'empty' bin {lightest}. "
+            f"Consolidation takes several moves."
+        )
+
+    return (
+        f"{problem.describe()}\n\n"
+        f"CURRENT SOLUTION uses {n_bins} bins. Bin loads (lightest first):\n"
+        f"{report}\n\n"
+        f"SITUATION: {situation}\n\n"
+        f"Every move is capacity-checked in code, so an illegal move is rejected — "
+        f"aim for a LEGAL, USEFUL one. Respond with ONLY one JSON object, no prose:\n"
+        f'  {{"merge": [i, j]}}   empty bin j into bin i (needs load[i]+load[j] <= {cap:g}); count -1\n'
+        f'  {{"empty": b}}        redistribute all of bin b\'s items into other bins\' gaps; count -1\n'
+        f'  {{"swap": [a, b]}}    exchange item a and item b (different bins); count unchanged, opens gaps\n'
+        f'  {{"move": {{"item": k, "to": j}}}}   move item k into bin j\n\n'
+        f"{_move_payload(problem, solution)}"
+    )
+
+
 def _extract_move_from_obj(obj):
     """Pull one move tuple out of a JSON object, or None.
 
@@ -411,32 +493,7 @@ class ModificationAgent:
         return self._modify_move(problem, solution, seed=seed)
 
     def _modify_move(self, problem: Problem, solution: Solution, *, seed: int = 0) -> Solution:
-        cap = problem.instance.capacity
-        n_bins, report = _bin_report(problem, solution.repr)
-        prompt = (
-            f"{problem.describe()}\n\n"
-            f"CURRENT SOLUTION uses {n_bins} bins. Bin loads (lightest first):\n"
-            f"{report}\n\n"
-            f"Choose ONE move. Every move is checked against capacity {cap:g} in code, "
-            f"so an illegal move is simply rejected — aim for a LEGAL, USEFUL one.\n\n"
-            f"Move menu (respond with ONLY one of these JSON objects, no prose):\n"
-            f'  {{"merge": [i, j]}}   empty bin j into bin i. Legal only if '
-            f"load[i]+load[j] <= {cap:g}. Drops the bin count by 1.\n"
-            f'  {{"empty": b}}        redistribute ALL of bin b\'s items across the '
-            f"other bins' free space. Best on the LIGHTEST bin. Drops the count by 1 "
-            f"if its items fit in the gaps elsewhere.\n"
-            f'  {{"swap": [a, b]}}    exchange item a and item b (they must be in '
-            f"different bins). The count stays the same, but it moves free space "
-            f"around so that a later 'empty' or 'merge' becomes possible.\n"
-            f'  {{"move": {{"item": k, "to": j}}}}   move item k into bin j.\n\n'
-            f"STRATEGY: if no two bins merge directly, use 'empty' on the lightest "
-            f"bin. If that won't fit either, 'swap' a large item out of a nearly-full "
-            f"bin for a small item elsewhere to open a gap, then a later turn can "
-            f"'empty' the freed bin. Consolidation may take several moves.\n\n"
-            f"Example: bin 4 has load 30 and bin 1 has load 60; 30 + 60 = 90 <= "
-            f'{cap:g}, so respond {{"merge": [1, 4]}}.\n\n'
-            f"{_move_payload(problem, solution)}"
-        )
+        prompt = _move_prompt(problem, solution)
         resp = self.backend.complete(prompt, system=SYSTEM_MOVE, seed=seed)
         move = _parse_move(resp.text)
         if move is None:

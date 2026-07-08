@@ -43,6 +43,21 @@ def _warm_start(problem: Problem) -> Solution | None:
     return None
 
 
+def _concentration(problem: Problem, repr_: list[int]) -> float:
+    """Sum of squared bin loads — the fill-concentration potential.
+
+    For a fixed total load, this is maximised by pushing load into fewer, fuller
+    bins (and correspondingly emptying others), which is exactly the direction
+    that makes a subsequent 'empty' or 'merge' possible. Used only to break ties
+    among equal-cost sideways moves, never to change the LLM's chosen move.
+    """
+    sizes = problem.instance.sizes
+    loads: dict[int, float] = {}
+    for i, b in enumerate(repr_):
+        loads[b] = loads.get(b, 0.0) + sizes[i]
+    return sum(v * v for v in loads.values())
+
+
 class LLMMetaheuristic(Solver):
     name = "llm_metaheuristic"
 
@@ -52,11 +67,24 @@ class LLMMetaheuristic(Solver):
         pop_size: int = 6,
         generations: int = 8,
         modify_mode: str = "move",
+        sideways: str = "concentrate",
     ):
+        if sideways not in ("plateau", "concentrate"):
+            raise ValueError(f"sideways must be 'plateau' or 'concentrate', got {sideways!r}")
         self.backend = backend or MockBackend()
         self.pop_size = pop_size
         self.generations = generations
         self.modify_mode = modify_mode
+        # How equal-cost (sideways) moves are accepted in move mode:
+        #   "plateau"     — accept any non-worsening feasible move (pure plateau walk).
+        #   "concentrate" — accept a sideways move only if it raises the packing's
+        #                    fill concentration (sum of load^2). Fixed total load
+        #                    means higher concentration skews load toward full bins
+        #                    and leaves emptier ones, which is what lets a later
+        #                    'empty'/'merge' drop the count. This guides the LLM's
+        #                    noisy swaps toward productive states without the code
+        #                    choosing the move — the model still proposes every one.
+        self.sideways = sideways
 
     def solve(self, problem: Problem, *, seed: int = 0) -> SolveResult:
         start = self._now()
@@ -103,14 +131,24 @@ class LLMMetaheuristic(Solver):
                 elif child.meta.get("move_status") == "rejected":
                     moves_rejected += 1
                 # Acceptance. In move mode a single move rarely *strictly* reduces
-                # the bin count, so accept any non-worsening feasible move (plateau
-                # traversal) — otherwise the operator is inert. In assignment mode
-                # keep strict elitism. Either way the global best (below) only
-                # advances on a real improvement, so the greedy floor still holds.
-                if self.modify_mode == "move":
-                    accept = child.feasible and not problem.better(parent.cost, child.cost)
-                else:
+                # the bin count, so we must accept sideways (equal-cost) moves or
+                # the operator is inert. A strict improvement is always taken; an
+                # equal-cost move is taken per the `sideways` rule (plain plateau,
+                # or only if it raises fill concentration). In assignment mode keep
+                # strict elitism. Either way the global best (below) only advances
+                # on a real improvement, so the greedy floor still holds.
+                if self.modify_mode != "move":
                     accept = child.feasible and problem.better(child.cost, parent.cost)
+                elif not child.feasible:
+                    accept = False
+                elif problem.better(child.cost, parent.cost):
+                    accept = True  # strict improvement (fewer bins)
+                elif problem.better(parent.cost, child.cost):
+                    accept = False  # regression
+                elif self.sideways == "concentrate":
+                    accept = _concentration(problem, child.repr) > _concentration(problem, parent.repr)
+                else:  # "plateau"
+                    accept = True
                 refined.append(child if accept else parent.copy())
             population = refined + population[n_refine:]
 
