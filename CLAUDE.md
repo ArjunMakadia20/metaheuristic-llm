@@ -324,6 +324,52 @@ model to choose among (still a genuine choice, not a handed-over answer), rather
 than expecting it to derive the redistribution itself. Do not read the merge-set
 gain as "prompting solved it": the move the benchmark needs is still unselected.
 
+### Forced step-by-step reasoning on the raw empty move (2026-07-09)
+
+Open question from the disclosure probe: is the empty-move wall "won't simulate"
+(fixable by *forcing* the redistribution walk-through) or "can't simulate" (a
+deeper wall)? Changed the **raw prompt only** to compel an explicit, plain-text
+walk-through before the final move — for any `empty` considered, list each item of
+the bin, name the specific destination bin, and confirm its remaining free space,
+*then* emit the move. Prompt-only: no code proposes/verifies/ranks; the probe
+still merely scores the final move. Deployed prompt untouched. Empty set, both
+models, identical seeds (controls all matched the baseline exactly — clean run):
+
+```
+random/empty set (40 states), llm_raw:   pre-forcing → post-forcing (hit / rej)
+  8B    0.000 (rej 40)  →  0.375 (rej 25)
+  14B   0.000 (rej 36)  →  0.000 (rej 40)
+(controls unchanged: greedy 1.000, random_unif 0.075, random_fam 0.500, llm_hint 1.000)
+```
+
+**The metric split is real but the "forcing worked" reading is FALSE — the walk-
+through never happened.** Inspecting responses (and a full 40-state 8B scan)
+settles the mechanism: with `think:false`, **both models ignored the walk-through
+instruction and emitted a bare `{"empty": b}`** — 8B wrote prose on **0 / 40**
+states, and its family shifted to `empty` on **40 / 40**. So what the forcing
+prompt actually did was *bias both models to the `empty` family* (its emphasis on
+emptying), not induce any reasoning. 8B's unverified empty-target guesses then
+happened to be feasible **15 / 40 = 0.375**; 14B's were feasible **0 / 40** (3/3
+sampled responses were likewise bare `{"empty": b}`, all illegal per the full
+probe's 40 rejects). Neither model simulated the redistribution — 8B just guesses
+a legal target more often than 14B on this set. `fallbacks=0` throughout; the
+moves were cleanly parsed, so this is genuine model output, not a parse artefact.
+
+**Verdict: fork case #2 (the deeper wall), not case #1.** Compelling the model to
+reason did not make it reason — it declined the walk-through and emitted an
+unchecked empty target. The apparent 8B "win" is prompt-induced family bias plus
+luck (37.5% of blind empty guesses are legal), and it is fragile: the *larger*
+model guesses worse (0%), the opposite of a reasoning improvement. Also note the
+task-flagged pattern in its strongest form — not "reasons then ignores its
+conclusion," but *refuses to reason at all and answers anyway*. One honest
+confound: the probe runs `think:false` (project default, to avoid qwen3 thinking-
+transcript timeouts), so this tested *forced visible* reasoning; whether
+`think:true` internal reasoning would help is a separate, untested mechanism (and
+carries the timeout risk the project deliberately avoids). The result points at an
+**external feasibility check** (compute which bins are actually emptyable and let
+the model *choose among* them), not at more prompting — a bin's redistributability
+is exactly the sub-problem the model won't do inline even when ordered to.
+
 **Next steps, highest-leverage first:**
 - ~~A larger local model rerun of `operator_probe.py`~~ **(done 2026-07-09:** 14B
   halved illegal moves but raw hit-rate stayed sub-random — 0.000 empty / 0.280
@@ -333,11 +379,13 @@ gain as "prompting solved it": the move the benchmark needs is still unselected.
   MERGE selection — 14B raw 0.280 → 0.640, at the `random_fam` bar — but the
   empty-only set stayed at 0.000; see the capacity-disclosure probe above). The
   `empty` move is the wall, and it's a *reasoning* wall, not information.
-- **Make the `empty` move selectable, not derivable.** The disclosure probe shows
-  neither 8B nor 14B will *derive* the redistribute-a-bin move even when named and
-  given free space (empty-only set stuck at 0.000). Next probe: precompute a short
-  menu of candidate `empty` targets (the bins that CAN be redistributed) and have
-  the model *choose one* — a genuine selection among real options, not a
+- **Make the `empty` move selectable, not derivable.** Two probes now agree: the
+  disclosure probe (naming + free space) left the empty-only set at 0.000, and the
+  forced-reasoning probe showed the model *declines to simulate at all* (0/40 walk-
+  throughs, emits a bare unchecked `{"empty": b}`) — so neither more information nor
+  a compelled walk-through unblocks it. Next probe: precompute a short menu of
+  candidate `empty` targets (the bins that CAN be redistributed) and have the model
+  *choose one* — a genuine selection among real options, not a
   handed-over answer (stays inside the zero-fake rule, like `random_fam` picking a
   family). Measure raw hit-rate on the empty-only set: does choosing-from-a-menu
   clear `random_fam` where deriving-from-scratch flatlined?
