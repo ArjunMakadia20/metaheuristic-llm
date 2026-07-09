@@ -53,6 +53,27 @@ class MockBackend(LLMBackend):
     def complete(self, prompt: str, *, system: str = "", seed: int = 0) -> LLMResponse:
         payload = _extract_json_payload(prompt)
         rng = random.Random(seed)
+        # Move mode: the payload carries the current assignment and asks for a
+        # single move. Priority mirrors the real strategy — a direct merge if one
+        # exists, else empty the lightest redistributable bin, else a legal swap,
+        # else a harmless no-op. Every branch is well-formed JSON, so the
+        # move-parsing/applying machinery is exercised with no parse fallback.
+        if payload and payload.get("respond_with") == "one_move" and "sizes" in payload:
+            assignment = payload.get("assignment", [])
+            sizes, cap = payload["sizes"], payload["capacity"]
+            merge = _mock_merge(assignment, sizes, cap)
+            if merge is not None:
+                return LLMResponse(text=json.dumps({"merge": merge}), meta={"backend": "mock"})
+            b = _mock_empty(assignment, sizes, cap)
+            if b is not None:
+                return LLMResponse(text=json.dumps({"empty": b}), meta={"backend": "mock"})
+            swap = _mock_swap(assignment, sizes, cap)
+            if swap is not None:
+                return LLMResponse(text=json.dumps({"swap": swap}), meta={"backend": "mock"})
+            first_bin = assignment[0] if assignment else 0
+            return LLMResponse(
+                text=json.dumps({"move": {"item": 0, "to": first_bin}}), meta={"backend": "mock"}
+            )
         if payload and "sizes" in payload and "capacity" in payload:
             assignment = _ffd(payload["sizes"], payload["capacity"], rng, jitter="jitter" in prompt)
             return LLMResponse(text=json.dumps({"assignment": assignment}), meta={"backend": "mock"})
@@ -216,6 +237,73 @@ class OllamaBackend(LLMBackend):
 
 
 # --- helpers ------------------------------------------------------------
+def _mock_merge(assignment: list[int], sizes: list[float], capacity: float) -> list[int] | None:
+    """Return two bin indices [i, j] whose loads fit together, or None.
+
+    The offline stand-in for 'the model picked a valid merge': pick the two
+    lightest bins that can be combined without exceeding capacity.
+    """
+    loads: dict[int, float] = {}
+    for i, b in enumerate(assignment):
+        loads[b] = loads.get(b, 0.0) + sizes[i]
+    order = sorted(loads, key=lambda b: loads[b])
+    for a in range(len(order)):
+        for c in range(a + 1, len(order)):
+            i, j = order[a], order[c]
+            if loads[i] + loads[j] <= capacity + 1e-9:
+                return [i, j]
+    return None
+
+
+def _mock_empty(assignment: list[int], sizes: list[float], capacity: float) -> int | None:
+    """Return the lightest bin whose items all fit (FFD) into the other bins, else None.
+
+    Offline stand-in for 'the model chose a bin to empty'. Mirrors the code-side
+    redistribution: largest item first into the fullest feasible other bin.
+    """
+    loads: dict[int, float] = {}
+    members: dict[int, list[int]] = {}
+    for i, b in enumerate(assignment):
+        loads[b] = loads.get(b, 0.0) + sizes[i]
+        members.setdefault(b, []).append(i)
+    for target in sorted(loads, key=lambda b: loads[b]):  # lightest first
+        others = {b: loads[b] for b in loads if b != target}
+        if not others:
+            continue
+        ok = True
+        for it in sorted(members[target], key=lambda i: -sizes[i]):
+            dest = next((b for b in sorted(others, key=lambda b: -others[b])
+                         if others[b] + sizes[it] <= capacity + 1e-9), None)
+            if dest is None:
+                ok = False
+                break
+            others[dest] += sizes[it]
+        if ok:
+            return target
+    return None
+
+
+def _mock_swap(assignment: list[int], sizes: list[float], capacity: float) -> list[int] | None:
+    """Return two item indices [a, b] in different bins whose exchange stays feasible.
+
+    Offline stand-in for a plateau swap. Deterministic: the first feasible
+    cross-bin pair in index order.
+    """
+    loads: dict[int, float] = {}
+    for i, b in enumerate(assignment):
+        loads[b] = loads.get(b, 0.0) + sizes[i]
+    n = len(assignment)
+    for a in range(n):
+        for b in range(a + 1, n):
+            ba, bb = assignment[a], assignment[b]
+            if ba == bb or sizes[a] == sizes[b]:
+                continue
+            if (loads[ba] - sizes[a] + sizes[b] <= capacity + 1e-9
+                    and loads[bb] - sizes[b] + sizes[a] <= capacity + 1e-9):
+                return [a, b]
+    return None
+
+
 def _extract_json_payload(prompt: str) -> dict | None:
     """Pull the last ```json ... ``` block out of a prompt, if present."""
     marker = "```json"
