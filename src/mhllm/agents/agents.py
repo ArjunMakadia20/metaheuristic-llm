@@ -182,6 +182,15 @@ class InitializationAgent:
         return pool
 
 
+def _bin_loads(problem: Problem, repr_: list[int]) -> list[tuple[int, float]]:
+    """``(bin, load)`` pairs, lightest first — the order the report uses."""
+    sizes = problem.instance.sizes
+    loads: dict[int, float] = {}
+    for i, b in enumerate(repr_):
+        loads[b] = loads.get(b, 0.0) + sizes[i]
+    return sorted(loads.items(), key=lambda kv: kv[1])
+
+
 def _bin_report(problem: Problem, repr: list[int]) -> tuple[int, str]:
     """Per-bin load report, lightest bin first (the natural merge candidates).
 
@@ -267,9 +276,24 @@ def _move_prompt(problem: Problem, solution: Solution, *, hints: bool = True) ->
     n_bins, report = _bin_report(problem, solution.repr)
 
     if not hints:
+        # Raw (no-hint) probe prompt. We surface the *information* a count-reducing
+        # move needs — each bin's remaining capacity, and the general rule that a
+        # merge or an empty removes a bin — but deliberately DO NOT compute which
+        # specific pairs merge or which bin is emptyable, nor hand over a move. The
+        # model must still reason out the legal, count-reducing move itself; that is
+        # what separates this from the deployed (hints=True) prompt.
+        remaining = ", ".join(
+            f"bin {b} has {cap - load:g} free"
+            for b, load in _bin_loads(problem, solution.repr)
+        )
         situation = (
-            "Choose ONE move that reduces the number of bins (or sets up a later "
-            "reduction). Reason about the loads above yourself."
+            f"Remaining capacity per bin: {remaining}. Two kinds of move REMOVE a "
+            f"bin: (a) MERGE two bins whose loads sum to <= {cap:g} (all of one "
+            f"bin's items fit in the other, emptying it); (b) EMPTY a bin by "
+            f"redistributing every one of its items into other bins that have "
+            f"enough free space. Using the remaining-capacity numbers above, work "
+            f"out yourself which bins qualify, then choose ONE move that reduces "
+            f"the bin count (or a swap that opens the free space to set one up)."
         )
         return _render_move_prompt(problem, solution, n_bins, report, situation, cap)
 

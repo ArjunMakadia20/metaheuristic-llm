@@ -202,7 +202,7 @@ def main():
 
     # LLM: per-state (dbins, fallback, rejected) for each prompt variant.
     if backend.name != "mock":
-        print(f"Querying qwen3:8b: {len(states)} states x 2 prompt variants "
+        print(f"Querying {args.model}: {len(states)} states x 2 prompt variants "
               f"({2 * len(states)} calls)...", flush=True)
     hint = [pick_llm(p, s, backend, hints=True) for p, s, m in states]
     raw = [pick_llm(p, s, backend, hints=False) for p, s, m in states]
