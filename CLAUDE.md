@@ -238,12 +238,58 @@ delta in the honest-result block above) — a small but real improvement, still
 have no *single* improving move; the 2 wins are multi-move escapes the search
 completed).
 
+### Model-scale probe: does raw move selection improve at 14B? (2026-07-09)
+
+The 8B probe left one variable untested: is qwen's raw-selection failure a
+*scale* limit or a *prompting* one? Re-ran `operator_probe.py` with **only
+`--model` changed** (qwen3:8b → qwen3:14b, local Ollama, zero-cost), same
+instances/seeds/prompts, both test sets. Full picker tables (`llm_raw` is the
+scale-sensitive row; the rest are identical fixed baselines):
+
+```
+random/empty set (40 states)          merge set (25 states)
+picker        8B→14B hit  8B→14B rej   picker        8B→14B hit  8B→14B rej
+greedy (ub)   1.000 1.000   0    0     greedy (ub)   1.000 1.000   0    0
+random_unif   0.075 0.075   –    –     random_unif   0.120 0.120   –    –
+random_fam    0.500 0.500   –    –     random_fam    0.640 0.640   –    –
+llm_hint      1.000 1.000   0    0     llm_hint      0.960 1.000   1    0
+llm_raw       0.000 0.000  40   27     llm_raw       0.040 0.280  24    9
+```
+
+**Finding: scale fixed *legality* but not *selection* — this is the third
+pre-registered fork.** Going 8B→14B roughly halved the illegal (capacity-
+violating) moves on both sets — random `rejected` 40→27, merge 24→9 — so the
+bigger model *does* reason better about whether loads fit. But the count-reducing
+`hit_rate` stayed **below both chance baselines**: flat at **0.000** on the sparse
+empty set (base rate 0.033 — even its now-legal moves are all neutral, never the
+one `empty` that drops a bin), and up to **0.280** on the richer merge set but
+still far under `random_fam`'s **0.640**. So 14B proposes legal moves more often,
+yet still doesn't *rank* toward the one that removes a bin. `fallbacks=0`
+throughout — genuine model output, not parse artefacts.
+
+**Implication (do not overreach):** the open "model or method?" question does
+**not** resolve to "just use a bigger model." One size step bought legality, not
+selection — raw hit-rate is still sub-random. The next lever is the **raw
+prompt**, not more scale: it should surface each bin's *remaining capacity* and
+name the count-reducing target explicitly, since the model can now respect
+capacity but isn't being shown the quantity that identifies the winning move. The
+*deployed* operator is unaffected — `llm_hint` stays 0.96–1.0 because the code
+hint already supplies exactly that; the gap is purely in unaided reasoning. A
+32B/larger rerun is a cheap confirm but no longer the decisive one; the fork the
+data landed in points at prompting.
+
 **Next steps, highest-leverage first:**
-- **A larger local model** (e.g. 14B/32B via Ollama, still zero-cost) rerun of
-  `operator_probe.py` is now the single most decisive experiment: the probe shows
-  qwen:8b's raw move selection is worse than random, and the mock proves the
-  method works — so the open question "is it the model or the method?" reduces to
-  "does raw hit-rate rise with model size?" One `--model` swap answers it.
+- ~~A larger local model rerun of `operator_probe.py`~~ **(done 2026-07-09:** 14B
+  halved illegal moves but raw hit-rate stayed sub-random — 0.000 empty / 0.280
+  merge, both under `random_fam` — see the model-scale probe above). The scale
+  question is answered: **more scale is not the selection fix.**
+- **Prompt the raw operator with remaining capacity.** The scale probe shows 14B
+  can respect capacity but still can't *rank* toward the count-reducing move. The
+  highest-leverage next probe: add per-bin remaining-capacity and an explicit
+  "which single move drops a bin" framing to the *raw* (hint-free) prompt, then
+  re-run `operator_probe.py` — does raw hit-rate clear `random_fam` without the
+  code handing over the move? This tests the method honestly (no precomputed
+  answer) where scale failed.
 - ~~Re-confirm the FFD tie under the fixed prompt~~ **(done 2026-07-08:** the
   fixes turned the pure tie into 2/21 wins, 17.90% → 16.32% gap, `fallbacks=0`).
 - **Don't hand qwen the answer.** It is tempting to precompute the winning
