@@ -295,7 +295,7 @@ def _move_prompt(problem: Problem, solution: Solution, *, hints: bool = True) ->
             f"out yourself which bins qualify, then choose ONE move that reduces "
             f"the bin count (or a swap that opens the free space to set one up)."
         )
-        return _render_move_prompt(problem, solution, n_bins, report, situation, cap)
+        return _render_move_prompt(problem, solution, n_bins, report, situation, cap, reason=True)
 
     mergeable, lightest, empty_target = _move_hints(problem, solution.repr)
 
@@ -338,15 +338,41 @@ def _move_prompt(problem: Problem, solution: Solution, *, hints: bool = True) ->
     return _render_move_prompt(problem, solution, n_bins, report, situation, cap)
 
 
-def _render_move_prompt(problem, solution, n_bins, report, situation, cap) -> str:
-    """Assemble the shared move-prompt body (instance, loads, SITUATION, menu)."""
+def _render_move_prompt(problem, solution, n_bins, report, situation, cap, *, reason: bool = False) -> str:
+    """Assemble the shared move-prompt body (instance, loads, SITUATION, menu).
+
+    ``reason=True`` (raw probe only) forces an explicit redistribution walk-through
+    before the final move: for any ``empty`` it considers, the model must list each
+    item of the bin, name the specific other bin it would go into, and confirm that
+    bin's remaining capacity — then emit the final move JSON last. This tests
+    whether the embedded feasibility reasoning is one the model *won't* do (unlocks
+    when compelled) or *can't* do. It is prompt-only: the code still merely SCORES
+    the final move; it never tells the model whether a move is legal. Default
+    ``reason=False`` leaves the deployed (hints=True) prompt byte-for-byte
+    unchanged.
+    """
+    if reason:
+        answer = (
+            f"Before answering, if you are considering an EMPTY move, WORK IT OUT "
+            f"STEP BY STEP first, in plain text: pick the bin to empty; then for "
+            f"EACH item in that bin, name the specific other bin you would move it "
+            f"into and check that bin's remaining free space is >= the item's size "
+            f"(update the free space as you place each item). If every item finds a "
+            f"home, the empty is legal; if any item has no bin with room, it is not "
+            f"— pick a different move. AFTER the walk-through, emit your final choice "
+            f"as the LAST line: exactly ONE JSON object from this menu, nothing after it:\n"
+        )
+    else:
+        answer = (
+            f"Every move is capacity-checked in code, so an illegal move is rejected — "
+            f"aim for a LEGAL, USEFUL one. Respond with ONLY one JSON object, no prose:\n"
+        )
     return (
         f"{problem.describe()}\n\n"
         f"CURRENT SOLUTION uses {n_bins} bins. Bin loads (lightest first):\n"
         f"{report}\n\n"
         f"SITUATION: {situation}\n\n"
-        f"Every move is capacity-checked in code, so an illegal move is rejected — "
-        f"aim for a LEGAL, USEFUL one. Respond with ONLY one JSON object, no prose:\n"
+        f"{answer}"
         f'  {{"merge": [i, j]}}   empty bin j into bin i (needs load[i]+load[j] <= {cap:g}); count -1\n'
         f'  {{"empty": b}}        redistribute all of bin b\'s items into other bins\' gaps; count -1\n'
         f'  {{"swap": [a, b]}}    exchange item a and item b (different bins); count unchanged, opens gaps\n'
