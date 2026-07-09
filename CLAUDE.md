@@ -132,27 +132,36 @@ state-aware `_move_prompt`, `sideways="concentrate"` acceptance, and opt-in
 Session 5 probed whether the model actually *selects* good moves (see the probe
 subsection below) and fixed two prompt bugs it exposed._
 
-**Honest result: the LLM metaheuristic TIES greedy FFD — it does not beat it —
-on every FFD-beatable instance, with `fallbacks=0` throughout.** Measured on the
-21 instances (n∈{15,18,20,24}) where the GA proves FFD leaves a gap (ga < ffd),
-real qwen3:8b, move mode, pop=6/gen=10:
+**Honest result (re-confirmed 2026-07-08, post prompt-fix): the LLM metaheuristic
+now BEATS greedy FFD on 2 of 21 FFD-beatable instances and ties the other 19,
+with `fallbacks=0` throughout.** Measured on the 21 instances (n∈{15,18,20,24})
+where the GA proves FFD leaves a gap (ga < ffd), real qwen3:8b, move mode,
+pop=6/gen=10/seed=0:
 
 ```
 solver               mean_cost  mean_gap_pct  fallbacks  repairs  beats_ffd  runs
 genetic_algorithm    5.857      0.0           0          0        21         21
+llm_metaheuristic    6.762      16.32         0          22       2          21
 simulated_annealing  6.81       17.11         0          0        1          21
-greedy_ffd           6.857      17.9          0          0        0          21
-llm_metaheuristic    6.857      17.9          0          19       0          21
+greedy_ffd           6.857      17.90         0          0        0          21
 ```
 
-`llm_metaheuristic` matches `greedy_ffd` cost-for-cost on all 21 (beats_ffd=0),
-matches SA, and loses to the GA (which beats FFD on all 21). `fallbacks=0` on
-every row — the model genuinely produced the accepted solution on every call, so
-the tie is trustworthy, not the safe-fallback faking a number. (`repairs=19` is
-init-phase: qwen's *assignment*-mode seed proposals overflow and get repaired;
-the move phase itself never repairs — its moves are feasible by construction.)
-s201 specifically still ties at 7 under pop6/gen8, gen12, gen14, **and best-of-5**
-(388s/solve, still 7) — more compute did not crack it.
+**Re-confirmation delta.** The *original* n=21 sweep predated the two Experiment
+#2 prompt fixes (`respond_with:"one_move"`; `_move_hints` scanning all bins, not
+just the lightest) and showed a **pure tie** — `llm_metaheuristic` = `greedy_ffd`
+at 17.90% gap, `beats_ffd=0`. Re-running the identical 21 instances/seed under the
+fixed prompts, **two ties flipped to genuine wins** — `n18_s193` and `n20_s43`,
+both 6 bins vs FFD's 7, `fallbacks=0` — lowering the mean gap 17.90% → 16.32%
+(`beats_ffd` 0 → 2). The fix that mattered: the all-bins empty scan now surfaces a
+redistributable *non-lightest* bin (and the neutral `respond_with` stops nudging
+qwen toward illegal merges), so the search occasionally completes a swap→empty
+escape it previously never landed. The other 19 still tie; s201 still ties at 7
+(also tied under gen12/gen14/best-of-5 pre-fix — more compute alone did not crack
+it). `fallbacks=0` on every row, so the 2 wins are trustworthy, not fallback
+artefacts. `repairs` (22 total) is init-phase only — qwen's *assignment*-mode seed
+proposals overflow and get repaired; the move phase never repairs (feasible by
+construction). Still a modest result — 2/21 wins, and it loses to the GA (0% gap)
+— but it is now a genuine win on some instances, not a pure tie.
 
 **Why — the sharpened structural finding.** The FFD warm start is not just a
 single-*merge* local optimum, it is a single-*move* one: across a 300-seed scan,
@@ -163,20 +172,22 @@ swap that reshuffles free space, *then* an empty that drops the count. The
 operator set + search **can** do this: driven by the deterministic MockBackend
 (systematic move selection) it beats FFD on **~half** the beatable instances
 offline (13/26 at gen=14, seed 0; more with multiple seeds), s201 among them
-(7→6). qwen3:8b cannot — its swaps are semantically plausible but
-don't converge on the specific gap-opening one, so it plateau-walks and ties.
-The state-aware prompt did lift engagement (on the s201 incumbent, from proposing
-only overflowing merges — 0/10 legal — to using the right `swap`/`empty` family,
-~10–15 of 24 moves applied per solve), but better move *selection* still wasn't
-enough to find the productive 2-step on this model.
+(7→6). qwen3:8b lands this only rarely — post-fix it completes the swap→empty
+escape on 2/21 (≈10%), far below the mock's ~50%; on the rest its swaps are
+plausible but don't converge on the specific gap-opening one, so it plateau-walks
+and ties. The state-aware prompt lifted engagement (on the s201 incumbent, from
+proposing only overflowing merges — 0/10 legal — to using the right `swap`/`empty`
+family, ~10–15 of 24 moves applied per solve), and the all-bins empty hint tipped
+two instances over, but better move *selection* still isn't enough for most.
 
 **Honest takeaway.** The move interface + richer operators are the right design:
 output is always well-formed and every applied move is feasible by construction
-(`fallbacks=0`, no format/feasibility failures). But an 8B local model used as a
-one-move-per-call operator inherits classical single-move local-search's trap and
-can't reliably plan the multi-bin escape, so on bin packing it ties FFD rather
-than beating it. This is a real, trustworthy negative result — do **not** report
-it as a win. The mechanism ceiling (mock beats FFD on ~half the beatable set)
+(`fallbacks=0`, no format/feasibility failures). An 8B local model used as a
+one-move-per-call operator largely inherits classical single-move local-search's
+trap: on bin packing it mostly ties FFD, beating it on only 2/21 even after the
+prompt fixes, and losing to the GA everywhere. This is a modest, trustworthy
+result — 2 genuine wins, not a pure tie, but do **not** oversell it. The mechanism
+ceiling (mock beats FFD on ~half the beatable set)
 shows the limit is the model, not the framework.
 
 ### Operator probe: does qwen actually *select* good moves? (session 5)
@@ -219,10 +230,13 @@ throughout, so this isn't a parse artefact — the model genuinely emitted these
 emit a merge — which biased it toward merges regardless of the recommendation;
 now `"one_move"`. (2) `_move_hints` only checked the *lightest* bin for
 emptyability, so it wrongly reported "nothing emptyable" when another bin was
-redistributable; now it scans all bins. Both changed the deployed prompt, so the
-n=21 FFD sweep above predates them — the structural swap→empty finding is
-unaffected (FFD packings still have no single-empty move), but the exact FFD tie
-numbers should be re-confirmed under the fixed prompt as a follow-up.
+redistributable; now it scans all bins. **Both fixes were re-confirmed on the
+n=21 FFD sweep (2026-07-08):** they moved the aggregate from a pure tie
+(17.90% gap, 0 wins) to 16.32% gap with 2 genuine wins (see the re-confirmation
+delta in the honest-result block above) — a small but real improvement, still
+`fallbacks=0`. The structural swap→empty finding is unaffected (FFD packings still
+have no *single* improving move; the 2 wins are multi-move escapes the search
+completed).
 
 **Next steps, highest-leverage first:**
 - **A larger local model** (e.g. 14B/32B via Ollama, still zero-cost) rerun of
@@ -230,8 +244,8 @@ numbers should be re-confirmed under the fixed prompt as a follow-up.
   qwen:8b's raw move selection is worse than random, and the mock proves the
   method works — so the open question "is it the model or the method?" reduces to
   "does raw hit-rate rise with model size?" One `--model` swap answers it.
-- **Re-confirm the FFD tie** under the fixed prompt (`bench_beatable.py
-  --backend ollama`), since the n=21 sweep predates the two prompt fixes.
+- ~~Re-confirm the FFD tie under the fixed prompt~~ **(done 2026-07-08:** the
+  fixes turned the pure tie into 2/21 wins, 17.90% → 16.32% gap, `fallbacks=0`).
 - **Don't hand qwen the answer.** It is tempting to precompute the winning
   swap→empty in code and have the model "pick" it, but that fakes an LLM win
   (the zero-fake rule). Any next step must keep the model genuinely choosing —
