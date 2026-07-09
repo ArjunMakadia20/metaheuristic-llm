@@ -278,18 +278,69 @@ hint already supplies exactly that; the gap is purely in unaided reasoning. A
 32B/larger rerun is a cheap confirm but no longer the decisive one; the fork the
 data landed in points at prompting.
 
+### Raw-prompt capacity disclosure: does surfacing free space unblock selection? (2026-07-09)
+
+The scale probe pointed at the raw prompt, so we changed **only the `hints=False`
+(raw) prompt** — added each bin's *remaining capacity* as explicit numbers and
+*named* the two count-reducing move types in general terms (merge if two loads sum
+to <= cap; empty by redistributing a bin's items into others' gaps) — while
+**deliberately not** enumerating which specific moves are legal or handing over a
+move (that would collapse `llm_raw` into `llm_hint`). Deployed prompt untouched.
+Re-ran both models, both sets, identical seeds:
+
+```
+random/empty set (40 states)          merge set (25 states)
+picker        pre → post hit  rej      picker        pre → post hit  rej
+llm_raw  8B   0.000 → 0.000  40→40     llm_raw  8B   0.040 → 0.160  24→21
+llm_raw 14B   0.000 → 0.000  27→36     llm_raw 14B   0.280 → 0.640   9→ 7
+random_fam (bar)     0.500              random_fam (bar)     0.640
+```
+(all other pickers unchanged: greedy 1.000, random_unif 0.075/0.120, llm_hint
+1.000/0.96–1.0; `fallbacks=0` on every row.)
+
+**Split finding — the information helped MERGE selection but NOT the EMPTY move;
+the empty-only set stayed pinned at 0.000, so this is fork case #2.** On the
+**merge** set, disclosure worked as hoped: 14B's raw hit-rate more than doubled
+(0.280 → **0.640**, now exactly matching the `random_fam` bar) and 8B quadrupled
+(0.040 → 0.160), with rejects down — so for *merges*, missing information really
+was part of the bottleneck. But on the **empty-only** set — where the sole
+improving family is `empty` (redistribute one bin) — **both models stayed at
+0.000**, even though the new prompt explicitly names the empty move and hands over
+per-bin free space. 14B's rejects there went *up* (27 → 36): told merges reduce
+the count, it attempts more of them, but no two bins merge on this set, so they're
+illegal. The model never reasons out the redistribute-a-whole-bin move regardless
+of being told it exists and given the numbers.
+
+**Implication:** for the `empty` move the wall is **reasoning, not information** —
+emptying a bin is a multi-item packing sub-problem (simulate placing several items
+into several bins' gaps), and neither 8B nor 14B will carry that out from a
+description. This is exactly what the empty-only set isolates. Naming moves +
+surfacing capacity is a genuine, cheap win for the *merge* family (14B now at the
+chance bar) and worth keeping, but it does **not** unblock the count-dropping
+`empty` that FFD-beatable instances actually require. Flag for rethink: the next
+idea has to make the empty move *reachable by selection*, not just *nameable* —
+e.g. offer a small enumerated set of already-computed candidate empties for the
+model to choose among (still a genuine choice, not a handed-over answer), rather
+than expecting it to derive the redistribution itself. Do not read the merge-set
+gain as "prompting solved it": the move the benchmark needs is still unselected.
+
 **Next steps, highest-leverage first:**
 - ~~A larger local model rerun of `operator_probe.py`~~ **(done 2026-07-09:** 14B
   halved illegal moves but raw hit-rate stayed sub-random — 0.000 empty / 0.280
   merge, both under `random_fam` — see the model-scale probe above). The scale
   question is answered: **more scale is not the selection fix.**
-- **Prompt the raw operator with remaining capacity.** The scale probe shows 14B
-  can respect capacity but still can't *rank* toward the count-reducing move. The
-  highest-leverage next probe: add per-bin remaining-capacity and an explicit
-  "which single move drops a bin" framing to the *raw* (hint-free) prompt, then
-  re-run `operator_probe.py` — does raw hit-rate clear `random_fam` without the
-  code handing over the move? This tests the method honestly (no precomputed
-  answer) where scale failed.
+- ~~Prompt the raw operator with remaining capacity~~ **(done 2026-07-09:** helped
+  MERGE selection — 14B raw 0.280 → 0.640, at the `random_fam` bar — but the
+  empty-only set stayed at 0.000; see the capacity-disclosure probe above). The
+  `empty` move is the wall, and it's a *reasoning* wall, not information.
+- **Make the `empty` move selectable, not derivable.** The disclosure probe shows
+  neither 8B nor 14B will *derive* the redistribute-a-bin move even when named and
+  given free space (empty-only set stuck at 0.000). Next probe: precompute a short
+  menu of candidate `empty` targets (the bins that CAN be redistributed) and have
+  the model *choose one* — a genuine selection among real options, not a
+  handed-over answer (stays inside the zero-fake rule, like `random_fam` picking a
+  family). Measure raw hit-rate on the empty-only set: does choosing-from-a-menu
+  clear `random_fam` where deriving-from-scratch flatlined?
 - ~~Re-confirm the FFD tie under the fixed prompt~~ **(done 2026-07-08:** the
   fixes turned the pure tie into 2/21 wins, 17.90% → 16.32% gap, `fallbacks=0`).
 - **Don't hand qwen the answer.** It is tempting to precompute the winning
