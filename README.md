@@ -109,6 +109,29 @@ beatable set — so the limit here is the 8B model, not the framework. This is a
 real negative result, reported as such; see the "current state" note in
 `CLAUDE.md`.
 
+### Does the LLM actually reason about moves?
+
+The tie above raises a sharper question, so a controlled probe
+(`examples/operator_probe.py`) isolates it: it scores the model's **raw** move
+selection — bin loads and the move menu only, no code-computed hint — against
+random baselines, on states where an improving move provably exists. Every result
+below is `fallbacks=0`, i.e. genuine model output.
+
+- **The deployed operator's competence is the code's, not the model's.** With the
+  code-computed hint in place the operator picks an improving move ~96–100% of the
+  time; strip the hint and raw selection drops *below* random. The model is
+  largely transcribing a move the code already found.
+- **Scale buys legality, not selection.** Going 8B → 14B roughly halves the
+  capacity-violating moves the model proposes, but it does not pick better ones —
+  and on the count-reducing "empty a bin" move the larger model does *worse*.
+- **Information isn't the bottleneck for the hard move.** Given per-bin free space
+  *and* told the "empty" move exists, the model still never selects it; when
+  *compelled* to write out the redistribution step by step first, both models
+  refuse and emit an unchecked answer anyway. Emptying a bin is an embedded
+  feasibility sub-problem the model won't simulate on demand — tested under
+  `think:false` (forced *visible* reasoning); native `think:true` reasoning is
+  untested.
+
 ## Library usage
 
 ```python
@@ -144,8 +167,11 @@ pytest -q   # 73 tests, all offline (no Ollama or network needed)
 - [x] Structured move-based modify operator (`merge`/`empty`/`swap`/`move`, each
       validated and applied in code) — every proposal is now well-formed and
       feasible by construction (`fallbacks=0`); it ties FFD on qwen3:8b
-- [ ] A larger local model (14B/32B via Ollama, still zero-cost) — the offline
-      mechanism ceiling suggests the model, not the method, is the current limit
+- [x] Larger local model (14B via Ollama) — tested; scale improves move
+      *legality*, not *selection*, and does not clear the empty-move wall. See the
+      operator-probe findings above
+- [ ] Test whether native `think:true` internal reasoning clears the empty-move
+      wall that forced *visible* reasoning did not
 - [ ] Add TSP and job-shop scheduling problems
 - [ ] Add an OR-Tools baseline for an exact/near-exact reference point
 - [ ] Convergence plots (cost vs. iteration) from `SolveResult.history`
