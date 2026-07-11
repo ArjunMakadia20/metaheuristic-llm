@@ -1,5 +1,11 @@
 # mhllm — LLM-Guided Metaheuristics for Combinatorial Optimization
 
+[![CI](https://github.com/ArjunMakadia20/metaheuristic-llm/actions/workflows/ci.yml/badge.svg)](https://github.com/ArjunMakadia20/metaheuristic-llm/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue)
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
+![Tests](https://img.shields.io/badge/tests-73%20passing-brightgreen)
+![Cost](https://img.shields.io/badge/cost-%240%20(local%20only)-success)
+
 A reusable library where **LLM agents generate, mutate, and repair** candidate
 solutions to hard combinatorial problems, benchmarked rigorously against
 classical baselines (greedy heuristics, genetic algorithms, simulated
